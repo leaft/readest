@@ -349,15 +349,15 @@ const useBookShortcuts = ({ sideBarBookKey, bookKeys }: UseBookShortcutsProps) =
     }, 100);
   };
 
-  const applyZoomLevel = (zoomLevel: number) => {
-    if (!sideBarBookKey) return;
-    const view = getView(sideBarBookKey);
-    const bookData = getBookData(sideBarBookKey);
-    const viewSettings = getViewSettings(sideBarBookKey)!;
+  const applyZoomLevel = (zoomLevel: number, bookKey = sideBarBookKey) => {
+    if (!bookKey) return;
+    const view = getView(bookKey);
+    const bookData = getBookData(bookKey);
+    const viewSettings = getViewSettings(bookKey)!;
     if (bookData?.isFixedLayout) {
       view?.renderer.setAttribute('scale-factor', zoomLevel);
       viewSettings!.zoomLevel = zoomLevel;
-      setViewSettings(sideBarBookKey, viewSettings!);
+      setViewSettings(bookKey, viewSettings!);
     }
   };
 
@@ -469,10 +469,17 @@ const useBookShortcuts = ({ sideBarBookKey, bookKeys }: UseBookShortcutsProps) =
     eventDispatcher.dispatch('tts-backward', { bookKey: sideBarBookKey, byMark: false });
   };
 
-  const ttsHighlightSentence = () => {
-    if (!sideBarBookKey) return;
-    eventDispatcher.dispatch('tts-highlight-sentence', { bookKey: sideBarBookKey });
-  };
+  // The media highlight button names the book Read Aloud plays.
+  const ttsHighlight =
+    (unit: 'sentence' | 'paragraph') => (event?: KeyboardEvent | MessageEvent) => {
+      const eventBookKey =
+        event instanceof MessageEvent && typeof event.data?.bookKey === 'string'
+          ? event.data.bookKey
+          : null;
+      const bookKey = eventBookKey || sideBarBookKey;
+      if (!bookKey) return;
+      eventDispatcher.dispatch('tts-highlight', { bookKey, unit });
+    };
 
   const toggleBookmark = () => {
     if (!sideBarBookKey) return;
@@ -506,7 +513,7 @@ const useBookShortcuts = ({ sideBarBookKey, bookKeys }: UseBookShortcutsProps) =
   const handlePinchZoom = (event: CustomEvent) => {
     const zoomLevel = event.detail?.zoomLevel;
     if (zoomLevel != null) {
-      applyZoomLevel(zoomLevel);
+      applyZoomLevel(zoomLevel, event.detail?.bookKey);
     }
   };
 
@@ -582,7 +589,8 @@ const useBookShortcuts = ({ sideBarBookKey, bookKeys }: UseBookShortcutsProps) =
       onTTSGoPreviousSentence: ttsGoPreviousSentence,
       onTTSGoNextParagraph: ttsGoNextParagraph,
       onTTSGoPreviousParagraph: ttsGoPreviousParagraph,
-      onTTSHighlightSentence: ttsHighlightSentence,
+      onTTSHighlightSentence: ttsHighlight('sentence'),
+      onTTSHighlightParagraph: ttsHighlight('paragraph'),
       onReloadPage: reloadPage,
       onCloseWindow: closeWindow,
       onQuitApp: quitApp,

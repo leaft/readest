@@ -19,13 +19,14 @@ import {
   MdTextDecrease,
   MdTextIncrease,
 } from 'react-icons/md';
+import { PiHighlighterFill } from 'react-icons/pi';
 import { RiForward30Line, RiReplay15Line, RiVoiceAiFill } from 'react-icons/ri';
 import { TbArrowBarToRight } from 'react-icons/tb';
 import { useAppRouter } from '@/hooks/useAppRouter';
 import { TTSVoice, TTSVoicesGroup } from '@/services/tts';
 import { MEDIA_OVERLAY_VOICE_ID } from '@/services/tts/mediaOverlay';
 import type { TTSLoopState } from '@/services/tts/TTSController';
-import { saveViewSettings } from '@/helpers/settings';
+import { saveSysSettings, saveViewSettings } from '@/helpers/settings';
 import { useEnv } from '@/context/EnvContext';
 import { useAuth } from '@/context/AuthContext';
 import { useReaderStore } from '@/store/readerStore';
@@ -43,7 +44,12 @@ import { getBookProgress } from '@/store/readerProgressStore';
 import { MULTILINGUAL_LANG } from '@/services/tts/types';
 import { getPagePreviewText, getSampleText } from '@/services/tts/voicePreviewText';
 import Dialog from '@/components/Dialog';
-import { BoxedList, SettingsRow, SettingsSelect } from '@/components/settings/primitives';
+import {
+  BoxedList,
+  SettingsInput,
+  SettingsRow,
+  SettingsSelect,
+} from '@/components/settings/primitives';
 import VoiceList from '@/components/tts/VoiceList';
 import { PageInfo } from '@/types/book';
 import { TTSPlaybackInfo } from './usePlaybackInfo';
@@ -104,6 +110,7 @@ type TTSPlayerSheetProps = {
   onTogglePlay: () => void;
   onBackward: (byMark: boolean) => void;
   onForward: (byMark: boolean) => void;
+  onHighlight?: () => void;
   loopState: TTSLoopState;
   onToggleLoop: () => void;
   onGetLyricLoopRange: () => { start: number; end: number } | null;
@@ -118,11 +125,16 @@ type TTSPlayerSheetProps = {
   voiceId: string;
   onSelectTimeout: (bookKey: string, value: number) => void;
   onSeek: (seconds: number) => Promise<void>;
+  onSeekRelative: (seconds: number) => Promise<void>;
   onSeekPreview: (seconds: number) => void;
   onGetPlaybackInfo: () => TTSPlaybackInfo | null;
   // Lyric view (#5755). Present only when the engine aligns audio to the text;
   // supportsLyrics false keeps the cover player.
   supportsLyrics: boolean;
+  supportsNarrationTimeSkip: boolean;
+  // Seconds the outer buttons skip in recorded narration, replacing the
+  // paragraph steps; undefined keeps the paragraph steps.
+  skipInterval?: number;
   // Playing, but nothing audible yet — the transport button wears a ring.
   buffering: boolean;
   onGetLyrics: () => Promise<TTSLyrics | null>;
@@ -155,6 +167,7 @@ const TTSPlayerSheet = ({
   onTogglePlay,
   onBackward,
   onForward,
+  onHighlight,
   loopState,
   onToggleLoop,
   onGetLyricLoopRange,
@@ -166,9 +179,12 @@ const TTSPlayerSheet = ({
   voiceId,
   onSelectTimeout,
   onSeek,
+  onSeekRelative,
   onSeekPreview,
   onGetPlaybackInfo,
   supportsLyrics,
+  supportsNarrationTimeSkip,
+  skipInterval,
   buffering,
   onGetLyrics,
   onGetActiveIndex,
@@ -287,6 +303,18 @@ const TTSPlayerSheet = ({
     group.voices.some((voice) => voice.id === MEDIA_OVERLAY_VOICE_ID),
   );
   const isNarrating = selectedVoice === MEDIA_OVERLAY_VOICE_ID;
+  const canCustomizeNarrationSkip = supportsNarrationTimeSkip && hasTimeline && !audioTransport;
+
+  const saveSkipInterval = (input: HTMLInputElement) => {
+    const current = useSettingsStore.getState().settings.ttsNarrationSkipSeconds;
+    const value = input.valueAsNumber;
+    if (input.validity.badInput || (input.value && (!Number.isSafeInteger(value) || value < 1))) {
+      input.value = current?.toString() ?? '';
+      return;
+    }
+    const next = input.value ? value : undefined;
+    if (next !== current) void saveSysSettings(envConfig, 'ttsNarrationSkipSeconds', next);
+  };
 
   // Fresh open: land on the main view with current rate/voice.
   useEffect(() => {
@@ -429,10 +457,18 @@ const TTSPlayerSheet = ({
   // view floats the standard dialog close pill over its top-right corner.
   // Transport labels by step size: sentence and paragraph for speech, time
   // skip and audiobook chapter for a paired recording.
-  const prevLargeLabel = audioTransport ? _('Previous Chapter') : _('Previous Paragraph');
+  const prevLargeLabel = skipInterval
+    ? _('Back {{count}} Seconds', { count: skipInterval })
+    : audioTransport
+      ? _('Previous Chapter')
+      : _('Previous Paragraph');
   const prevSmallLabel = audioTransport ? _('Back 15 Seconds') : _('Previous Sentence');
   const nextSmallLabel = audioTransport ? _('Forward 30 Seconds') : _('Next Sentence');
-  const nextLargeLabel = audioTransport ? _('Next Chapter') : _('Next Paragraph');
+  const nextLargeLabel = skipInterval
+    ? _('Forward {{count}} Seconds', { count: skipInterval })
+    : audioTransport
+      ? _('Next Chapter')
+      : _('Next Paragraph');
   const loopLabel =
     loopState === 'off'
       ? _('Set Repeat Start (A)')
@@ -648,11 +684,17 @@ const TTSPlayerSheet = ({
                 className={arrowButtonClass}
                 title={prevLargeLabel}
                 aria-label={prevLargeLabel}
-                onClick={() => onBackward(false)}
+                onClick={() =>
+                  skipInterval ? void onSeekRelative(-skipInterval) : onBackward(false)
+                }
                 disabled={!clientsReady}
               >
                 {audioTransport ? (
                   <MdSkipPrevious size={iconSize24} />
+                ) : skipInterval ? (
+                  <span className='block max-w-10 truncate font-semibold tabular-nums'>
+                    −{skipInterval}
+                  </span>
                 ) : (
                   <MdKeyboardDoubleArrowLeft size={iconSize24} />
                 )}
@@ -707,11 +749,17 @@ const TTSPlayerSheet = ({
                 className={arrowButtonClass}
                 title={nextLargeLabel}
                 aria-label={nextLargeLabel}
-                onClick={() => onForward(false)}
+                onClick={() =>
+                  skipInterval ? void onSeekRelative(skipInterval) : onForward(false)
+                }
                 disabled={!clientsReady}
               >
                 {audioTransport ? (
                   <MdSkipNext size={iconSize24} />
+                ) : skipInterval ? (
+                  <span className='block max-w-10 truncate font-semibold tabular-nums'>
+                    +{skipInterval}
+                  </span>
                 ) : (
                   <MdKeyboardDoubleArrowRight size={iconSize24} />
                 )}
@@ -770,6 +818,19 @@ const TTSPlayerSheet = ({
                 {timerCaption}
               </span>
             </button>
+            {onHighlight && (
+              <button
+                type='button'
+                aria-label={_('Highlight')}
+                onClick={onHighlight}
+                className='not-eink:bg-base-200 eink-bordered flex h-14 min-w-0 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl'
+              >
+                <PiHighlighterFill size={iconSize18} />
+                <span className='text-base-content/60 max-w-full truncate px-1 text-xs'>
+                  {_('Highlight')}
+                </span>
+              </button>
+            )}
           </div>
           {!isNarrating && downloads.supported && downloads.chapters.length > 0 && (
             <button
@@ -807,8 +868,31 @@ const TTSPlayerSheet = ({
         />
       )}
       {view === 'speed' && (
-        <div className='flex w-full flex-col items-center pb-4 pt-2'>
+        <div className='flex w-full flex-col items-center gap-4 pb-4 pt-2'>
           <SpeedRuler rate={rate} onSelect={handleSelectRate} />
+          {canCustomizeNarrationSkip && (
+            // The hint goes under the card: a row description is clamped to
+            // one line and cut it off on a phone.
+            <BoxedList className='w-full' description={_('Leave blank to skip by paragraph.')}>
+              <SettingsRow label={_('Skip Interval (Seconds)')}>
+                <SettingsInput
+                  type='number'
+                  inputMode='numeric'
+                  min={1}
+                  step={1}
+                  aria-label={_('Skip Interval (Seconds)')}
+                  defaultValue={skipInterval ?? ''}
+                  className='w-20'
+                  onBlur={(event) => saveSkipInterval(event.currentTarget)}
+                  // Capture phase: Dialog stops every keydown from bubbling
+                  // past its box, so a bubbling Enter handler never runs.
+                  onKeyDownCapture={(event) => {
+                    if (event.key === 'Enter') event.currentTarget.blur();
+                  }}
+                />
+              </SettingsRow>
+            </BoxedList>
+          )}
         </div>
       )}
       {view === 'voice' && (
