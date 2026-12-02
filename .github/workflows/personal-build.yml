@@ -2,7 +2,7 @@ name: Build self-hosted Readest
 
 on:
   push:
-    branches: [personal-build]
+    branches: [personal-build-macos]
   workflow_dispatch:
 
 permissions:
@@ -22,25 +22,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: Android ARM64
-            runner: ubuntu-latest
-            rust-targets: aarch64-linux-android
-            artifact: Readest-Android-arm64
-            files: apps/readest-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
           - platform: macOS Universal
-            runner: macos-latest
+            runner: macos-15-intel
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
             target: universal-apple-darwin
             bundle: dmg
             artifact: Readest-macOS-universal
             files: target/universal-apple-darwin/release/bundle/dmg/*.dmg
-          - platform: Windows x64
-            runner: windows-latest
-            rust-targets: x86_64-pc-windows-msvc
-            target: x86_64-pc-windows-msvc
-            bundle: nsis
-            artifact: Readest-Windows-x64
-            files: target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
