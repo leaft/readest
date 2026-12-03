@@ -2508,6 +2508,7 @@
   "Custom text-to-speech services and (encrypted) API keys": "自定义语音朗读服务及（加密的）API 密钥",
   "Hello! This is how this voice sounds.": "你好！这个声音听起来是这样的。",
   "Custom TTS Services": "自定义语音朗读服务",
+  "OpenAI Realtime voices are AI-generated.": "OpenAI Realtime 的朗读语音由 AI 生成。",
   "Add TTS Service": "添加语音朗读服务",
   "Use your own API key with an OpenAI-compatible speech service. Requests go directly from this device to the service.": "使用你自己的 API 密钥连接兼容 OpenAI 的语音服务。请求直接从本设备发送到该服务。",
   "Voices": "声音",
