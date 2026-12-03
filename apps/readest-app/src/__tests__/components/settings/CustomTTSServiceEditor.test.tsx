@@ -34,6 +34,12 @@ const service: CustomTTSService = {
 afterEach(cleanup);
 
 describe('CustomTTSServiceEditor', () => {
+  it('defaults a new OpenAI service to Realtime mini with no HTTP format selector', () => {
+    render(<CustomTTSServiceEditor onBack={vi.fn()} />);
+    expect(screen.getByLabelText('Model')).toHaveProperty('value', 'gpt-realtime-2.1-mini');
+    expect(screen.queryByLabelText('Format')).toBeNull();
+  });
+
   it('saves a cleared API key as empty, so other devices drop it too', () => {
     render(<CustomTTSServiceEditor service={service} onBack={vi.fn()} />);
     fireEvent.change(screen.getByLabelText('API Key'), { target: { value: '' } });

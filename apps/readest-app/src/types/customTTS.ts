@@ -1,5 +1,5 @@
 /**
- * A user-configured OpenAI-compatible speech service (`POST {baseUrl}/audio/speech`).
+ * A user-configured speech service, including OpenAI-compatible HTTP and Realtime.
  * Its voices join the Read Aloud voice picker as one group; synced as the
  * `custom_tts` replica kind with `apiKey` encrypted.
  */
@@ -12,7 +12,7 @@ export interface CustomTTSService {
   model: string;
   /** Style instructions for models that take them (e.g. gpt-4o-mini-tts). */
   instructions?: string;
-  /** Audio format to request; unset means MP3. 'none' sends no format, for
+  /** HTTP speech format to request; unset means MP3. 'none' sends no format, for
    * services that only produce their own default (often WAV). */
   responseFormat?: 'mp3' | 'wav' | 'none';
   /** Comma-separated voice names, used instead of asking the service, for

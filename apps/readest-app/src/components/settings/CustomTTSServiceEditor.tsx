@@ -7,7 +7,9 @@ import {
   isMiMoService,
   OpenAICompatibleSpeechProvider,
   speechEndpoint,
+  usesOpenAIRealtime,
 } from '@/services/tts/providers/openaiCompatible';
+import { OPENAI_REALTIME_MODELS } from '@/services/tts/providers/openaiRealtime';
 import type { CustomTTSService } from '@/types/customTTS';
 import {
   BoxedList,
@@ -24,7 +26,7 @@ const BASE_URL_PRESETS = [
   'http://127.0.0.1:8880/v1',
 ];
 
-const MODEL_PRESETS = ['gpt-4o-mini-tts', 'tts-1', 'tts-1-hd', 'kokoro'];
+const MODEL_PRESETS = [...OPENAI_REALTIME_MODELS, 'gpt-4o-mini-tts', 'tts-1', 'tts-1-hd', 'kokoro'];
 
 type Draft = Omit<CustomTTSService, 'id' | 'addedAt' | 'updatedAt'>;
 
@@ -57,6 +59,7 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
   const [voiceCount, setVoiceCount] = useState<number | null>(null);
 
   const canSave = !!draft.name.trim() && !!draft.baseUrl.trim() && !!draft.model.trim();
+  const realtime = usesOpenAIRealtime(draft);
 
   const update = (patch: Partial<Draft>) => {
     setDraft((d) => ({ ...d, ...patch }));
@@ -107,7 +110,11 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
     } catch (err) {
       // The URL it tried, so a wrong base URL is easy to spot.
       const message = err instanceof Error ? err.message : String(err);
-      setError(`${message}\n${speechEndpoint(test)}`);
+      try {
+        setError(`${message}\n${speechEndpoint(test)}`);
+      } catch {
+        setError(message);
+      }
     } finally {
       setTesting(false);
     }
@@ -218,7 +225,7 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             placeholder={_('Optional, for models that accept a speaking style')}
           />
         </Field>
-        {!isMiMoService(draft) && (
+        {!isMiMoService(draft) && !realtime && (
           <SettingsRow label={_('Format')}>
             <SettingsSelect
               value={draft.responseFormat ?? 'mp3'}
@@ -242,6 +249,11 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
       </BoxedList>
 
       <div className='flex flex-col gap-3 px-4'>
+        {realtime && (
+          <p className='text-base-content/70 text-sm'>
+            {_('OpenAI Realtime voices are AI-generated.')}
+          </p>
+        )}
         {error && <p className='text-error whitespace-pre-line break-words text-sm'>{error}</p>}
         {voiceCount !== null && (
           <p className='text-base-content/70 text-sm'>

@@ -1,7 +1,7 @@
 // The user's own speech services (OpenAI, Kokoro-FastAPI, SiliconFlow,
 // LocalAI, Xiaomi MiMo, ...) as one SpeechProvider. OpenAI-compatible
-// services use POST {baseUrl}/audio/speech; Xiaomi MiMo uses chat completions
-// with their key, straight from the device. Every configured service lives
+// services use POST {baseUrl}/audio/speech. OpenAI Realtime models and Xiaomi
+// MiMo use their own transports, with the user's key. Every service lives
 // behind this one provider; a voice id is `<service id>:<voice>`, so a request
 // routes to the service the picked voice belongs to. These APIs return no word
 // timings, so highlighting stays at sentence granularity.
@@ -9,6 +9,12 @@
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import type { CustomTTSService } from '@/types/customTTS';
 import { MULTILINGUAL_LANG, type TTSVoice, type TTSVoicesGroup } from '../types';
+import {
+  isOpenAIRealtimeModel,
+  OPENAI_REALTIME_VOICES,
+  realtimeEndpoint,
+  synthesizeOpenAIRealtime,
+} from './openaiRealtime';
 import {
   type SpeechProvider,
   SpeechSynthesisFatalError,
@@ -53,6 +59,9 @@ export const isMiMoService = (service: Pick<CustomTTSService, 'baseUrl'>): boole
   }
 };
 
+export const usesOpenAIRealtime = (service: Pick<CustomTTSService, 'baseUrl' | 'model'>): boolean =>
+  !isMiMoService(service) && isOpenAIRealtimeModel(service.model);
+
 // Statuses that no later request can get past (bad key, wrong URL or model).
 const FATAL_STATUSES = new Set([401, 403, 404]);
 // Statuses worth retrying; any other 4xx is about this sentence.
@@ -65,10 +74,11 @@ const endpoint = (service: CustomTTSService, path: string) =>
   `${service.baseUrl.replace(/(\/audio\/(speech|voices))?\/*$/, '')}${path}`;
 
 // MiMo's endpoint is known, so the path typed into its base URL is ignored.
-export const speechEndpoint = (service: CustomTTSService) =>
-  isMiMoService(service)
-    ? new URL('/v1/chat/completions', service.baseUrl).href
-    : endpoint(service, '/audio/speech');
+export const speechEndpoint = (service: CustomTTSService): string => {
+  if (isMiMoService(service)) return new URL('/v1/chat/completions', service.baseUrl).href;
+  if (usesOpenAIRealtime(service)) return realtimeEndpoint(service).href;
+  return endpoint(service, '/audio/speech');
+};
 
 const authHeaders = (service: CustomTTSService): Record<string, string> =>
   service.apiKey ? { Authorization: `Bearer ${service.apiKey}` } : {};
@@ -246,6 +256,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     const typed = service.voices?.split(',').flatMap((name) => name.trim() || []);
     if (typed?.length) return typed.map((name) => ({ name }));
     if (isMiMoService(service)) return MIMO_VOICES;
+    if (usesOpenAIRealtime(service)) return OPENAI_REALTIME_VOICES.map((name) => ({ name }));
     const key = `${service.id} ${service.baseUrl}`;
     const known = this.#lists.get(key);
     if (known) return known;
@@ -287,7 +298,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   cacheScope(req: SpeechSynthesisRequest): string {
     const service = this.#resolve(req.voice)?.service;
     // Only a non-MP3 format joins the key, so existing MP3 caches stay valid.
-    const format = service?.responseFormat;
+    const format = service && !usesOpenAIRealtime(service) ? service.responseFormat : undefined;
     return JSON.stringify([
       service?.baseUrl,
       service?.model,
@@ -304,6 +315,12 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     if (!resolved) throw new SpeechSynthesisPermanentError(`Unknown voice: ${req.voice}`);
     if (signal.aborted) throw abortError();
     const { service, voice } = resolved;
+    if (usesOpenAIRealtime(service)) {
+      return {
+        audio: await synthesizeOpenAIRealtime(service, req.text, voice, signal),
+        boundaries: [],
+      };
+    }
     const isMiMo = isMiMoService(service);
     // Follow the caller's signal only while the request is in flight: tauriFetch
     // rejects unhandled when a finished request is aborted.
