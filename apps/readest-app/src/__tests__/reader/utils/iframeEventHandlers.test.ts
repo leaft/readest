@@ -375,6 +375,74 @@ describe('iframeEventHandlers click gestures', () => {
     }
     expect(postedTypes(postSpy)).toContain('iframe-keydown');
   });
+
+  // #8263: Paragraph Mode is an aria-modal dialog, but it is a way of reading.
+  // A key typed in the book (focus slipped into it) goes to that book's
+  // overlay, never to the page behind it; a menu or dialog opened over it
+  // still takes the keys.
+  test('keys typed in the book go to the Paragraph Mode overlay', async () => {
+    const { eventDispatcher } = await import('@/utils/event');
+    const dispatchSpy = vi.spyOn(eventDispatcher, 'dispatchSync');
+    const { handleKeydown } = await importHandlers();
+    const paragraphMode = document.createElement('div');
+    paragraphMode.tabIndex = -1;
+    paragraphMode.setAttribute('role', 'dialog');
+    paragraphMode.setAttribute('aria-modal', 'true');
+    paragraphMode.setAttribute('data-reading-surface', 'paragraph');
+    paragraphMode.setAttribute('data-book-key', 'book-1');
+    const received: string[] = [];
+    paragraphMode.addEventListener('keydown', (e) => {
+      received.push(e.key);
+      e.preventDefault();
+    });
+    document.body.appendChild(paragraphMode);
+    const menu = document.createElement('div');
+    menu.setAttribute('role', 'menu');
+    menu.setAttribute('data-state', 'open');
+    const settings = document.createElement('dialog');
+    settings.setAttribute('open', '');
+    const keyEvent = {
+      key: 'ArrowDown',
+      code: 'ArrowDown',
+      ctrlKey: false,
+      shiftKey: false,
+      altKey: false,
+      metaKey: false,
+      repeat: false,
+      target: null,
+      getModifierState: () => false,
+      preventDefault: vi.fn(),
+      stopImmediatePropagation: vi.fn(),
+    } as unknown as KeyboardEvent;
+    try {
+      handleKeydown('book-1', keyEvent);
+      expect(received).toEqual(['ArrowDown']);
+      expect(document.activeElement).toBe(paragraphMode);
+      expect(keyEvent.preventDefault).toHaveBeenCalled();
+      expect(dispatchSpy).not.toHaveBeenCalled();
+      expect(postedTypes(postSpy)).not.toContain('iframe-keydown');
+
+      // Another book open beside it (parallel read) never steps this one.
+      paragraphMode.blur();
+      handleKeydown('book-2', keyEvent);
+      expect(received).toEqual(['ArrowDown']);
+      expect(document.activeElement).not.toBe(paragraphMode);
+
+      document.body.appendChild(menu);
+      handleKeydown('book-1', keyEvent);
+      expect(received).toEqual(['ArrowDown']);
+      menu.remove();
+
+      document.body.appendChild(settings);
+      handleKeydown('book-1', keyEvent);
+      expect(received).toEqual(['ArrowDown']);
+      expect(dispatchSpy).not.toHaveBeenCalled();
+    } finally {
+      menu.remove();
+      settings.remove();
+      paragraphMode.remove();
+    }
+  });
 });
 
 describe('single-tap opens image gallery / table zoom in reflowable books (#4584)', () => {
@@ -718,7 +786,13 @@ describe('a tap on a name the X-Ray underlines', () => {
   test('opens its X-Ray instead of turning the page', async () => {
     const name = document.createRange();
     const dispatch = await tapWith(name);
-    expect(dispatch).toHaveBeenCalledWith('xray-name', { bookKey: 'book-1', range: name });
+    // With the tap's point, where the Annotator looks for a highlight (#8241).
+    expect(dispatch).toHaveBeenCalledWith('xray-name', {
+      bookKey: 'book-1',
+      range: name,
+      x: 100,
+      y: 100,
+    });
     expect(postedTypes(postSpy)).not.toContain('iframe-single-click');
   });
 

@@ -145,20 +145,46 @@ be flipped to the logical equivalent.
   language. The foliate-js renderers set their own direction, and the corner
   progress readout keeps `dir='ltr'`.
 - **Side panels.** The sidebar and notebook are `dir='rtl'` only for a book
-  paged right to left in an RTL language, and `ltr` otherwise; their headers
-  are always `ltr`. A logical class on them never follows the UI. They sit on
-  the UI's edges (sidebar at the start, notebook at the end), so their e-ink
-  rule, drag bar, floating position, safe-area inset and macOS traffic-light
-  room pick a physical side from `getDirFromUILanguage()`.
+  paged right to left in an RTL language, and `ltr` otherwise, so the TOC and
+  notes read in the book's direction. A logical class on them never follows
+  the UI. Their chrome does: the headers, tab bars, search bar, chat history,
+  a note's date-and-actions row and the notebook editor set `dir` from
+  `getDirFromUILanguage()`, and book text inside that chrome (excerpts,
+  search terms, chat titles) takes `dir='auto'`. They sit on the UI's edges
+  (sidebar at the start, notebook at the end), so their e-ink rule, drag bar,
+  floating position, safe-area inset and macOS traffic-light room pick a
+  physical side from `getDirFromUILanguage()`.
+- **Page navigation.** The desktop footer and the navigation panel (page
+  arrows, progress slider) take the book's direction from `viewSettings.rtl`,
+  so they turn pages the way the book reads. The selection toolbar and the
+  phone footer's tabs and panels follow the UI like any other chrome.
 - **Left-to-right strings.** A number with an en-US unit or an identifier
   reads backwards in RTL text. `formatBytes` wraps its result in an LTR
   isolate; a block of such text takes `dir='ltr'`.
+- **Names on one cut-off line.** A title or name the user or a catalog
+  supplies, shown with `truncate` or `whitespace-nowrap`, takes `dir='auto'`,
+  so an English name in an Arabic UI is cut at its end, not its start. If
+  its box can be wider than the text (a block line, not a flex item sized to
+  its text), also add `[text-align:-webkit-match-parent] [text-align:match-parent]`
+  so a short name still lines up with the UI. Blink and WebKit take the
+  prefixed keyword, Gecko the plain one. Wrapped (`line-clamp`) text keeps
+  its start visible and needs neither, unless a parent sets `nowrap`.
 - **Physical edges and gestures.** A control tied to a screen edge or a swipe
   axis (the brightness and auto-scroll overlays) keeps `dir='ltr'` with a
   comment saying why.
-- **Icons.** Directional glyphs (arrows, chevrons, back) mirror with
-  `rtl:rotate-180`, or `rtl:-scale-x-100` when rotating would turn the glyph
-  upside down. Other icons (search, play, settings) don't mirror.
+- **Icons.** Directional glyphs (back/forward arrows, chevrons) mirror with
+  `rtl:-scale-x-100` on the icon itself: one class everywhere, and a mirror
+  never turns a glyph upside down the way `rtl:rotate-180` can. Don't swap
+  icons on an `isRtl` flag. Controls that follow the book's page direction
+  (page turn, image viewer) or a physical edge don't mirror, and neither do
+  other icons (search, play, settings). The reader's sidebar and notebook
+  take `dir` from the book, and `rtl:` matches under any `dir="rtl"`
+  ancestor: a panel's for an RTL book, or `<html>`'s around an LTR panel.
+  So icons in them don't take the class: they mirror on a direction set in
+  code. The panel headers follow the UI language, and docked UI follows the
+  panel it docks into (the notebook passes its `dir` to the docked
+  dictionary). `src/__tests__/components/rtl-mirror-icons.test.ts`
+  enforces this.
 
 **Set `dir` only on `<html>`.** `Providers.tsx` sets it from the UI language,
 and every component inherits it. Don't add `dir={getDirFromUILanguage()}` to

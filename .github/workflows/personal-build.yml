@@ -28,7 +28,7 @@ jobs:
             artifact: Readest-Android-arm64
             files: apps/readest-app/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk
           - platform: macOS Universal
-            runner: macos-latest
+            runner: macos-15-intel
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
             target: universal-apple-darwin
             bundle: dmg

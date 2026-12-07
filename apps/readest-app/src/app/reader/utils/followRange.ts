@@ -1,5 +1,5 @@
 import { ViewSettings } from '@/types/book';
-import { FoliateView } from '@/types/view';
+import { FoliateView, Renderer } from '@/types/view';
 
 // Text the book hides is still read aloud: a display:none long description
 // next to a figure, or screen-reader text off the left edge. It has no box on
@@ -25,25 +25,177 @@ const lineHeightAt = (range: Range) => {
 };
 
 // Whether the scrolled view places followed text itself. Vertical text scrolls
-// sideways, and a fixed-layout page measures its text from the page while the
-// renderer counts from the book's start: foliate places both, as before.
+// sideways: foliate places it, as before.
 export const placesScrolledFollow = (view: FoliateView) =>
-  view.renderer.scrolled &&
-  view.renderer.sideProp === 'height' &&
-  view.book.rendition?.layout !== 'pre-paginated';
+  view.renderer.scrolled && view.renderer.sideProp === 'height';
+
+// A vertically scrolled fixed-layout view shows the pages around the one under
+// its middle, which foliate names as shown: the page being read can be another
+// one on screen.
+export const showsPagesAround = (view: FoliateView) =>
+  placesScrolledFollow(view) && view.book.rendition?.layout === 'pre-paginated';
+
+// The loaded section the view follows the voice on: the one foliate names as
+// shown, or a page the reader has scrolled past, which can still be on screen:
+// the voice is followed there, not turned back to its top. A page ahead is
+// turned to.
+export const followedContent = <T extends { index?: number }>(
+  view: FoliateView,
+  contents: T[],
+  ttsIndex: number,
+) =>
+  (showsPagesAround(view) &&
+    ttsIndex < view.renderer.primaryIndex &&
+    contents.find((x) => x.index === ttsIndex)) ||
+  contents.find((x) => x.index === view.renderer.primaryIndex) ||
+  contents[0];
+
+// A fixed-layout page is a frame of its own, placed along the scrolled strip
+// and drawn at the zoom's scale, so its text is measured from the page while
+// the renderer counts from the book's start. Where the frame sits, and its
+// scale, map the one onto the other.
+export const pagePlacement = (view: FoliateView, range: Range) => {
+  const frame = range.startContainer.ownerDocument?.defaultView?.frameElement as
+    | HTMLElement
+    | null
+    | undefined;
+  if (
+    view.book.rendition?.layout !== 'pre-paginated' ||
+    view.renderer.sideProp !== 'height' ||
+    !frame?.offsetHeight
+  ) {
+    return { offset: 0, scale: 1, pageEnd: Infinity };
+  }
+  const rect = frame.getBoundingClientRect();
+  const offset = view.renderer.start + rect.y - view.renderer.getBoundingClientRect().y;
+  return {
+    offset,
+    // offsetHeight is the frame's layout height, before a transform scales it.
+    scale: rect.height / frame.offsetHeight,
+    pageEnd: offset + rect.height,
+  };
+};
+
+// The follow glides, easing out as foliate's animated scrolls do, only when
+// page turns animate: Paging Animation on, never on e-ink (the renderer's
+// `animated` attribute), and not when the system asks for reduced motion.
+const SCROLLED_FOLLOW_GLIDE_MS = 250;
+// Past two frames at 60 Hz, or one at 30 Hz.
+const LATE_FRAME_MS = 40;
+const glides = new WeakMap<Renderer, { target: number; stop: () => void }>();
+
+// Whether the view is on its way to the voice: a relocate meanwhile sees it
+// before it gets there.
+export const isFollowGliding = (view: FoliateView) => glides.has(view.renderer);
+
+// Where the follow last put the view. A scroll event for its own move arrives
+// a frame later: after a glide's last frame, and with no glide for a jump.
+const followPositions = new WeakMap<Renderer, number>();
+
+// Whether the view is where the follow put it: the scroll that got it there
+// was Read Aloud's, not the reader's (#8310).
+export const isAtFollowPosition = ({ renderer }: FoliateView) => {
+  const placed = followPositions.get(renderer);
+  return placed !== undefined && Math.abs(renderer.containerPosition - placed) <= 0.5;
+};
+
+const scrollFollowTo = (renderer: Renderer, aim: number, jump: boolean) => {
+  glides.get(renderer)?.stop();
+  // Scroll positions stop at the top: aim there, so the glide eases into it
+  // and text is judged where the view really ends up.
+  const target = Math.max(0, aim);
+  // A hidden WebView pauses animation frames while Read Aloud plays on, and
+  // the reading position is saved from where the view is (FoliateViewer).
+  if (
+    jump ||
+    !renderer.hasAttribute('animated') ||
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches ||
+    document.hidden
+  ) {
+    renderer.containerPosition = target;
+    followPositions.set(renderer, renderer.containerPosition);
+    return;
+  }
+  const from = renderer.containerPosition;
+  let placed = from;
+  let elapsed = 0;
+  let lastFrame: number | undefined;
+  let frame = 0;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => {
+    cancelAnimationFrame(frame);
+    clearTimeout(timeout);
+    glides.delete(renderer);
+  };
+  const step = (ms: number) => {
+    // The reader scrolled or started selecting text meanwhile: the view is
+    // theirs, as Read Aloud doesn't follow while text is selected.
+    if (
+      Math.abs(renderer.containerPosition - placed) > 0.5 ||
+      renderer.getContents().some(({ doc }) => (doc.getSelection()?.toString().length ?? 0) > 0)
+    ) {
+      return stop();
+    }
+    elapsed += ms;
+    const t = Math.min(1, elapsed / SCROLLED_FOLLOW_GLIDE_MS);
+    renderer.containerPosition = from + (target - from) * (1 - (1 - t) ** 2);
+    // Read back: the scroll position rounds to whole pixels.
+    placed = renderer.containerPosition;
+    followPositions.set(renderer, placed);
+    if (t < 1) frame = requestAnimationFrame(tick);
+    else stop();
+  };
+  // Many glides start with a sentence, whose other work holds up the first
+  // frames. The glide sets off once a frame comes on time, so it doesn't jump
+  // and stall on the way, or after as long as it takes itself.
+  //
+  // A frame moves it on by at most two frames at 60 Hz, the first by one: a
+  // glide held up later picks up where it paused instead of leaping ahead.
+  let waited = 0;
+  const tick = (now: number) => {
+    const ms = now - (lastFrame ?? now);
+    lastFrame = now;
+    if (!elapsed && ms > LATE_FRAME_MS) {
+      waited += ms;
+      if (waited < SCROLLED_FOLLOW_GLIDE_MS) {
+        frame = requestAnimationFrame(tick);
+        return;
+      }
+    }
+    step(Math.min(ms, 1000 / (elapsed ? 30 : 60)));
+  };
+  // Land when the glide would have if frames stop: the page was hidden
+  // meanwhile, or a CarPlay-only WebView reports visible without running any.
+  timeout = setTimeout(() => {
+    if (lastFrame === undefined || document.hidden) step(SCROLLED_FOLLOW_GLIDE_MS);
+  }, SCROLLED_FOLLOW_GLIDE_MS + 100);
+  frame = requestAnimationFrame(tick);
+  glides.set(renderer, { target, stop });
+};
 
 // Scroll once the text reaches an edge of the view. Measured, not compared
 // with the last relocate's visible range: a scroll relocates only after a
 // debounce, and a word spoken meanwhile must not scroll again.
+//
+// `jump`: Read Aloud has just moved the view itself (to the page it moves on
+// to, or back to the voice), with no glide and often before the screen shows
+// the move. A glide from there would drop the view to the new page's top and
+// glide back up, so the follow after the move jumps, as before the glide.
 export const followInScrolledView = (
   view: FoliateView,
   range: Range,
   viewSettings: ViewSettings,
+  jump = false,
 ) => {
   const rect = range.getBoundingClientRect();
   const { start, end, sideProp } = view.renderer;
-  const rangeTop = rect[sideProp === 'height' ? 'y' : 'x'];
-  const rangeBottom = rangeTop + rect[sideProp === 'height' ? 'height' : 'width'];
+  // Mid-glide, text is judged where the glide leaves the view, as the jump did.
+  // Read Aloud's own move ends the glide: text is judged where the view is.
+  const glide = jump ? undefined : glides.get(view.renderer);
+  const ahead = glide ? glide.target - view.renderer.containerPosition : 0;
+  const { offset, scale, pageEnd } = pagePlacement(view, range);
+  const rangeTop = offset + rect[sideProp === 'height' ? 'y' : 'x'] * scale;
+  const rangeBottom = rangeTop + rect[sideProp === 'height' ? 'height' : 'width'] * scale;
 
   const headerScrollOverlap = viewSettings.showHeader ? viewSettings.marginTopPx : 0;
   const footerScrollOverlap = viewSettings.showFooter ? viewSettings.marginBottomPx : 0;
@@ -51,19 +203,27 @@ export const followInScrolledView = (
   const scrollingOverlap =
     view.book.rendition?.layout === 'pre-paginated' ? viewSettings.scrollingOverlap : 0;
   const outOfView =
-    rangeBottom > end - footerScrollOverlap - scrollingOverlap ||
-    rangeTop < start + headerScrollOverlap + scrollingOverlap;
+    rangeBottom > end + ahead - footerScrollOverlap - scrollingOverlap ||
+    rangeTop < start + ahead + headerScrollOverlap + scrollingOverlap;
   if (!outOfView) return;
   if (!placesScrolledFollow(view)) {
     view.renderer.scrollToAnchor?.(range);
     return;
   }
   // At most halfway down, or in a short view the text would stay below it.
-  // Never inside the header band the check above counts as hidden: text
-  // landing there would be followed again on every line.
+  // Never inside the band the check above counts as hidden: text landing
+  // there would be followed again on every line.
   const context = Math.max(
-    Math.min(SCROLLED_FOLLOW_CONTEXT_LINES * lineHeightAt(range), (end - start) / 2),
-    headerScrollOverlap,
+    Math.min(SCROLLED_FOLLOW_CONTEXT_LINES * lineHeightAt(range) * scale, (end - start) / 2),
+    headerScrollOverlap + scrollingOverlap,
   );
-  view.renderer.containerPosition += rangeTop - start - context;
+  // foliate names the page under the middle of the view as the one shown.
+  // Past it, the voice's page reads as left behind: Read Aloud offers "Back to
+  // Read Aloud" and stops following. A pixel short, as scroll positions round.
+  scrollFollowTo(
+    view.renderer,
+    view.renderer.containerPosition +
+      Math.min(rangeTop - start - context, pageEnd - start - (end - start) / 2 - 1),
+    jump,
+  );
 };

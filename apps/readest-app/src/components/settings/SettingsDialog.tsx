@@ -11,13 +11,7 @@ import { VscSymbolColor } from 'react-icons/vsc';
 import { PiDotsThreeVerticalBold, PiRobot, PiSpeakerHigh } from 'react-icons/pi';
 import { LiaHandPointerSolid } from 'react-icons/lia';
 import { IoAccessibilityOutline } from 'react-icons/io5';
-import {
-  MdArrowBackIosNew,
-  MdArrowForwardIos,
-  MdChevronLeft,
-  MdChevronRight,
-  MdClose,
-} from 'react-icons/md';
+import { MdArrowBackIosNew, MdChevronRight, MdClose } from 'react-icons/md';
 import { FiSearch } from 'react-icons/fi';
 import { getDirFromUILanguage } from '@/utils/rtl';
 import { getCommandPaletteShortcut } from '@/services/environment';
@@ -517,15 +511,15 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
               aria-label={_('Back')}
               onClick={handleBack}
               className={
-                'btn btn-ghost btn-circle absolute left-3 flex h-8 min-h-8 w-8 hover:bg-transparent focus:outline-hidden'
+                'btn btn-ghost btn-circle absolute start-3 flex h-8 min-h-8 w-8 hover:bg-transparent focus:outline-hidden'
               }
             >
-              {isRtl ? <MdArrowForwardIos /> : <MdArrowBackIosNew />}
+              <MdArrowBackIosNew className='rtl:-scale-x-100' />
             </button>
             <div className='tab-title flex text-base font-semibold'>
               {currentPanel?.label || ''}
             </div>
-            <div className='absolute right-3'>{windowControls}</div>
+            <div className='absolute end-3'>{windowControls}</div>
           </div>
           <div className='flex w-full flex-row items-center justify-between'>
             <div
@@ -551,7 +545,7 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
                     )}
                     onClick={() => handleSetActivePanel(tab)}
                   >
-                    <Icon className='mr-0' />
+                    <Icon className='me-0' />
                     <span
                       className={clsx(
                         window.innerWidth < 640 && 'hidden',
@@ -572,7 +566,7 @@ const SettingsDialog: React.FC<{ bookKey: string }> = ({ bookKey }) => {
                 tabIndex={-1}
                 className='btn btn-ghost btn-circle flex h-8 min-h-8 w-8 shrink-0 items-center justify-center p-0'
               >
-                {isRtl ? <MdChevronLeft /> : <MdChevronRight />}
+                <MdChevronRight className='rtl:-scale-x-100' />
               </button>
             )}
             <div className='hidden sm:flex'>{windowControls}</div>

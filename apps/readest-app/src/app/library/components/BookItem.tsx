@@ -30,6 +30,8 @@ import BookCover from '@/components/BookCover';
 interface BookItemProps {
   book: Book;
   mode: LibraryViewModeType;
+  /** Fills the column width at the cover's own proportions, whatever the cover fit. */
+  masonry?: boolean;
   coverFit: LibraryCoverFitType;
   skeuomorphicCovers?: boolean;
   coverOnly?: boolean;
@@ -49,6 +51,7 @@ interface BookItemProps {
 const BookItem: React.FC<BookItemProps> = ({
   book,
   mode,
+  masonry = false,
   coverFit,
   skeuomorphicCovers,
   coverOnly = false,
@@ -83,8 +86,9 @@ const BookItem: React.FC<BookItemProps> = ({
   }
 
   const CELL_ASPECT_RATIO = 28 / 41;
-  const fitCoverInGrid = mode === 'grid' && coverFit === 'fit' && coverAspect !== null;
-  const shouldShrinkWidth = fitCoverInGrid && coverAspect! < CELL_ASPECT_RATIO;
+  const fitCoverInGrid = mode === 'grid' && (coverFit === 'fit' || masonry) && coverAspect !== null;
+  // A masonry tile grows with its cover instead of fitting a fixed cell.
+  const shouldShrinkWidth = fitCoverInGrid && !masonry && coverAspect! < CELL_ASPECT_RATIO;
   const bookitemMainStyle = fitCoverInGrid
     ? {
         aspectRatio: coverAspect!,
@@ -162,23 +166,27 @@ const BookItem: React.FC<BookItemProps> = ({
         />
         {isTransferring && (
           // E-ink cannot render a translucent wash — it dithers over the cover
-          // art — and has no shadows, so the scrim becomes a solid base-100
-          // panel with a 1px base-content border and ink-colored content.
+          // art — and has no shadows. A solid panel over the whole cover left
+          // it empty until the book had downloaded, so there the cover stays
+          // in view and only the progress sits on a small solid chip with a
+          // 1px base-content border. Elsewhere the chip makes no box at all.
           <div
-            className='absolute inset-0 flex items-center justify-center bg-black/40 eink:border eink:border-base-content eink:bg-base-100'
+            className='absolute inset-0 flex items-center justify-center bg-black/40 eink:bg-transparent'
             role='progressbar'
             aria-label={_('Downloading {{title}}', { title: book.title })}
             aria-valuenow={isIndeterminate ? undefined : Math.round(transferProgress)}
             aria-valuemin={0}
             aria-valuemax={100}
           >
-            {isIndeterminate ? (
-              <span className='loading loading-spinner loading-sm text-white eink:text-base-content' />
-            ) : (
-              <span className='eink:text-base-content text-sm font-semibold text-white not-eink:drop-shadow-xs'>
-                {Math.round(transferProgress)}%
-              </span>
-            )}
+            <span className='eink-bordered contents eink:flex eink:rounded-sm eink:px-2 eink:py-1'>
+              {isIndeterminate ? (
+                <span className='loading loading-spinner loading-sm text-white eink:text-base-content' />
+              ) : (
+                <span className='eink:text-base-content text-sm font-semibold text-white not-eink:drop-shadow-xs'>
+                  {Math.round(transferProgress)}%
+                </span>
+              )}
+            </span>
           </div>
         )}
         {seriesIndex !== undefined && (
@@ -190,7 +198,7 @@ const BookItem: React.FC<BookItemProps> = ({
           <div className='absolute inset-0 bg-black opacity-30 transition-opacity duration-300'></div>
         )}
         {isSelectMode && (
-          <div className='absolute bottom-1 right-1'>
+          <div className='absolute bottom-1 end-1'>
             {bookSelected ? (
               <MdCheckCircle className='fill-blue-500' />
             ) : (
@@ -208,10 +216,15 @@ const BookItem: React.FC<BookItemProps> = ({
           )}
         >
           <div className={clsx('min-w-0 flex-1', mode === 'list' && 'flex flex-col gap-1')}>
+            {/* A title takes its own direction, so an English title in an RTL UI
+                (or an Arabic one in an LTR UI) is cut at its end, not its start.
+                match-parent keeps it aligned with the UI: Blink and WebKit take the
+                -webkit- keyword, Gecko the plain one. */}
             <h4
               title={book.title}
+              dir='auto'
               className={clsx(
-                'overflow-hidden text-ellipsis font-semibold',
+                'overflow-hidden text-ellipsis font-semibold [text-align:-webkit-match-parent] [text-align:match-parent]',
                 mode === 'grid' && 'block whitespace-nowrap text-xs',
                 mode === 'list' && 'text-base max-sm:[overflow-wrap:anywhere] sm:line-clamp-1',
               )}
