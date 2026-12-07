@@ -87,4 +87,15 @@ describe('CustomTTSServiceEditor', () => {
       'https://api.xiaomimimo.com/v1/chat/completions',
     );
   });
+
+  it('suggests a MiniMax speech model when adding a service on an official MiniMax host', () => {
+    render(<CustomTTSServiceEditor onBack={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'https://api.minimax.io/v1' },
+    });
+
+    expect(screen.getByLabelText('Model')).toHaveProperty('value', 'speech-2.8-turbo');
+    expect(screen.getByLabelText('Format')).not.toBeNull();
+    expect(screen.queryByLabelText('Instructions')).toBeNull();
+  });
 });

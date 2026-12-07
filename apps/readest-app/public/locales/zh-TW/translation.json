@@ -2509,6 +2509,7 @@
   "OpenAI Realtime voices are AI-generated.": "OpenAI Realtime 的朗讀語音由 AI 生成。",
   "Add TTS Service": "新增語音朗讀服務",
   "Use your own API key with an OpenAI-compatible speech service. Requests go directly from this device to the service.": "使用你自己的 API 金鑰連接相容 OpenAI 的語音服務。請求會直接從本裝置傳送到該服務。",
+  "Use your own API key with a speech service such as OpenAI or MiniMax. Requests go directly from this device to the service.": "使用自己的 API 金鑰連線至 OpenAI 或 MiniMax 等語音服務。請求會直接從本裝置傳送至該服務。",
   "Voices": "聲音",
   "Instructions": "指令",
   "Optional, for models that accept a speaking style": "選填，用於支援朗讀風格的模型",

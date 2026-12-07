@@ -1,0 +1,79 @@
+import type { CustomTTSService } from '@/types/customTTS';
+import { SpeechSynthesisFatalError, SpeechSynthesisPermanentError } from './types';
+
+export const MINIMAX_TTS_BASE_URLS = ['https://api.minimax.cn/v1', 'https://api.minimax.io/v1'];
+export const MINIMAX_TTS_MODELS = ['speech-2.8-turbo', 'speech-2.8-hd'] as const;
+export const MINIMAX_TTS_VOICES = ['male-qn-qingse', 'female-shaonv'] as const;
+
+const miniMaxHosts = new Set([
+  'api.minimax.cn',
+  'api.minimax.io',
+  'api.minimaxi.com',
+  'api-bj.minimaxi.com',
+]);
+
+// Only official API hosts use the native protocol. Gateways can expose the
+// same model names with an OpenAI-compatible request and response.
+export const miniMaxSpeechEndpoint = (service: Pick<CustomTTSService, 'baseUrl'>): URL | null => {
+  try {
+    const url = new URL(service.baseUrl);
+    if (!miniMaxHosts.has(url.hostname) || !['http:', 'https:'].includes(url.protocol)) return null;
+    url.protocol = 'https:';
+    url.pathname = '/v1/t2a_v2';
+    url.hash = '';
+    return url;
+  } catch {
+    return null;
+  }
+};
+
+export const miniMaxSpeechBody = (service: CustomTTSService, text: string, voice: string) => ({
+  model: service.model,
+  text,
+  stream: false,
+  voice_setting: { voice_id: voice },
+  audio_setting: { format: service.responseFormat === 'wav' ? 'wav' : 'mp3' },
+  language_boost: 'auto',
+  output_format: 'hex',
+});
+
+interface MiniMaxSpeechResponse {
+  data?: { audio?: unknown; status?: number };
+  base_resp?: { status_code?: number; status_msg?: string };
+}
+
+// MiniMax may return a service error in an HTTP 200 response.
+// https://platform.minimax.cn/docs/api-reference/errorcode
+const fatalCodes = new Set([1004, 1008, 20132, 2022, 2042, 2043, 2049, 2053, 2054, 2056]);
+const permanentCodes = new Set([1026, 1027, 1042, 2013, 2014]);
+
+export const decodeMiniMaxAudio = async (
+  response: Response,
+  apiKey?: string,
+): Promise<ArrayBuffer> => {
+  const body = (await response.json()) as MiniMaxSpeechResponse | null;
+  const code = body?.base_resp?.status_code;
+  if (code !== undefined && code !== 0) {
+    const details = body?.base_resp?.status_msg || 'Request failed';
+    const message = `MiniMax ${code}: ${(apiKey ? details.replaceAll(apiKey, '[redacted]') : details).slice(0, 300)}`;
+    if (fatalCodes.has(code)) throw new SpeechSynthesisFatalError(message);
+    if (permanentCodes.has(code)) throw new SpeechSynthesisPermanentError(message);
+    throw new Error(message);
+  }
+
+  const hex = body?.data?.audio;
+  if (
+    typeof hex !== 'string' ||
+    hex.length % 2 !== 0 ||
+    !/^[0-9a-f]+$/i.test(hex) ||
+    (body?.data?.status !== undefined && body.data.status !== 2)
+  ) {
+    throw new Error('MiniMax returned no complete audio');
+  }
+
+  const audio = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < audio.length; i++) {
+    audio[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return audio.buffer;
+};

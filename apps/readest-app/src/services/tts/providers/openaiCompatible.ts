@@ -1,7 +1,7 @@
 // The user's own speech services (OpenAI, Kokoro-FastAPI, SiliconFlow,
-// LocalAI, Xiaomi MiMo, ...) as one SpeechProvider. OpenAI-compatible
-// services use POST {baseUrl}/audio/speech. OpenAI Realtime models and Xiaomi
-// MiMo use their own transports, with the user's key. Every service lives
+// LocalAI, Xiaomi MiMo, MiniMax, ...) as one SpeechProvider. OpenAI-compatible
+// services use POST {baseUrl}/audio/speech. OpenAI Realtime, Xiaomi MiMo and
+// MiniMax use their native APIs with the user's key. Every service lives
 // behind this one provider; a voice id is `<service id>:<voice>`, so a request
 // routes to the service the picked voice belongs to. These APIs return no word
 // timings, so highlighting stays at sentence granularity.
@@ -9,6 +9,12 @@
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import type { CustomTTSService } from '@/types/customTTS';
 import { MULTILINGUAL_LANG, type TTSVoice, type TTSVoicesGroup } from '../types';
+import {
+  decodeMiniMaxAudio,
+  MINIMAX_TTS_VOICES,
+  miniMaxSpeechBody,
+  miniMaxSpeechEndpoint,
+} from './miniMax';
 import {
   isOpenAIRealtimeModel,
   OPENAI_REALTIME_VOICES,
@@ -60,7 +66,9 @@ export const isMiMoService = (service: Pick<CustomTTSService, 'baseUrl'>): boole
 };
 
 export const usesOpenAIRealtime = (service: Pick<CustomTTSService, 'baseUrl' | 'model'>): boolean =>
-  !isMiMoService(service) && isOpenAIRealtimeModel(service.model);
+  isOpenAIRealtimeModel(service.model) &&
+  !isMiMoService(service) &&
+  !miniMaxSpeechEndpoint(service);
 
 // Statuses that no later request can get past (bad key, wrong URL or model).
 const FATAL_STATUSES = new Set([401, 403, 404]);
@@ -73,11 +81,11 @@ export const customVoiceId = (serviceId: string, voice: string) => `${serviceId}
 const endpoint = (service: CustomTTSService, path: string) =>
   `${service.baseUrl.replace(/(\/audio\/(speech|voices))?\/*$/, '')}${path}`;
 
-// MiMo's endpoint is known, so the path typed into its base URL is ignored.
+// Native providers resolve their own endpoints from the configured service.
 export const speechEndpoint = (service: CustomTTSService): string => {
   if (isMiMoService(service)) return new URL('/v1/chat/completions', service.baseUrl).href;
   if (usesOpenAIRealtime(service)) return realtimeEndpoint(service).href;
-  return endpoint(service, '/audio/speech');
+  return miniMaxSpeechEndpoint(service)?.href ?? endpoint(service, '/audio/speech');
 };
 
 const authHeaders = (service: CustomTTSService): Record<string, string> =>
@@ -256,6 +264,9 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     const typed = service.voices?.split(',').flatMap((name) => name.trim() || []);
     if (typed?.length) return typed.map((name) => ({ name }));
     if (isMiMoService(service)) return MIMO_VOICES;
+    if (miniMaxSpeechEndpoint(service)) {
+      return MINIMAX_TTS_VOICES.map((name) => ({ name, lang: 'zh-CN' }));
+    }
     if (usesOpenAIRealtime(service)) return OPENAI_REALTIME_VOICES.map((name) => ({ name }));
     const key = `${service.id} ${service.baseUrl}`;
     const known = this.#lists.get(key);
@@ -322,6 +333,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       };
     }
     const isMiMo = isMiMoService(service);
+    const miniMaxEndpoint = miniMaxSpeechEndpoint(service);
     // Follow the caller's signal only while the request is in flight: tauriFetch
     // rejects unhandled when a finished request is aborted.
     const controller = new AbortController();
@@ -346,20 +358,29 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
             }),
             ...(service.instructions ? { instructions: service.instructions } : {}),
           };
-      const res = await getAIFetch()(speechEndpoint(service), {
+      const res = await getAIFetch()(miniMaxEndpoint?.href ?? speechEndpoint(service), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders(service) },
-        body: JSON.stringify(body),
+        body: JSON.stringify(miniMaxEndpoint ? miniMaxSpeechBody(service, req.text, voice) : body),
         signal: controller.signal,
       });
       if (!res.ok) {
-        const detail = (await res.text().catch(() => '')).slice(0, 300);
-        const message = `${service.name}: HTTP ${res.status}${detail ? ` ${detail}` : ''}`;
-        if (FATAL_STATUSES.has(res.status)) throw new SpeechSynthesisFatalError(message);
+        const detail = await res.text().catch(() => '');
+        const safeDetail =
+          miniMaxEndpoint && service.apiKey
+            ? detail.replaceAll(service.apiKey, '[redacted]')
+            : detail;
+        const message = `${service.name}: HTTP ${res.status}${safeDetail ? ` ${safeDetail.slice(0, 300)}` : ''}`;
+        if (FATAL_STATUSES.has(res.status) || (miniMaxEndpoint && res.status === 402)) {
+          throw new SpeechSynthesisFatalError(message);
+        }
         if (res.status < 500 && !TRANSIENT_STATUSES.has(res.status)) {
           throw new SpeechSynthesisPermanentError(message);
         }
         throw new Error(message);
+      }
+      if (miniMaxEndpoint) {
+        return { audio: await decodeMiniMaxAudio(res, service.apiKey), boundaries: [] };
       }
       const audio = isMiMo ? await decodeMiMoAudio(res) : unwrapNestedWav(await res.arrayBuffer());
       return { audio, boundaries: [] };

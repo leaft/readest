@@ -4,6 +4,12 @@ import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useCustomTTSStore } from '@/store/customTTSStore';
 import {
+  MINIMAX_TTS_BASE_URLS,
+  MINIMAX_TTS_MODELS,
+  MINIMAX_TTS_VOICES,
+  miniMaxSpeechEndpoint,
+} from '@/services/tts/providers/miniMax';
+import {
   isMiMoService,
   OpenAICompatibleSpeechProvider,
   speechEndpoint,
@@ -22,11 +28,19 @@ import SubPageHeader from './SubPageHeader';
 
 const BASE_URL_PRESETS = [
   'https://api.openai.com/v1',
+  ...MINIMAX_TTS_BASE_URLS,
   'https://api.siliconflow.cn/v1',
   'http://127.0.0.1:8880/v1',
 ];
 
-const MODEL_PRESETS = [...OPENAI_REALTIME_MODELS, 'gpt-4o-mini-tts', 'tts-1', 'tts-1-hd', 'kokoro'];
+const MODEL_PRESETS = [
+  ...OPENAI_REALTIME_MODELS,
+  ...MINIMAX_TTS_MODELS,
+  'gpt-4o-mini-tts',
+  'tts-1',
+  'tts-1-hd',
+  'kokoro',
+];
 
 type Draft = Omit<CustomTTSService, 'id' | 'addedAt' | 'updatedAt'>;
 
@@ -60,11 +74,20 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
 
   const canSave = !!draft.name.trim() && !!draft.baseUrl.trim() && !!draft.model.trim();
   const realtime = usesOpenAIRealtime(draft);
+  const miniMax = !!miniMaxSpeechEndpoint(draft);
 
   const update = (patch: Partial<Draft>) => {
     setDraft((d) => ({ ...d, ...patch }));
     setError('');
     setVoiceCount(null);
+  };
+
+  const updateBaseUrl = (baseUrl: string) => {
+    const model =
+      !service && draft.model === OPENAI_REALTIME_MODELS[0] && miniMaxSpeechEndpoint({ baseUrl })
+        ? MINIMAX_TTS_MODELS[0]
+        : draft.model;
+    update({ baseUrl, model });
   };
 
   const cleaned = (): Draft => ({
@@ -144,7 +167,7 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
         parentLabel={_('Custom TTS Services')}
         currentLabel={service ? service.name : _('Add TTS Service')}
         description={_(
-          'Use your own API key with an OpenAI-compatible speech service. Requests go directly from this device to the service.',
+          'Use your own API key with a speech service such as OpenAI or MiniMax. Requests go directly from this device to the service.',
         )}
         onBack={onBack}
       />
@@ -166,7 +189,7 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             type='text'
             className={inputClass}
             value={draft.baseUrl}
-            onChange={(e) => update({ baseUrl: e.target.value })}
+            onChange={(e) => updateBaseUrl(e.target.value)}
             list='custom-tts-base-urls'
             placeholder={BASE_URL_PRESETS[0]}
           />
@@ -212,19 +235,21 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             className={inputClass}
             value={draft.voices ?? ''}
             onChange={(e) => update({ voices: e.target.value })}
-            placeholder='Kore, Puck, Zephyr'
+            placeholder={miniMax ? MINIMAX_TTS_VOICES.join(', ') : 'Kore, Puck, Zephyr'}
           />
         </Field>
-        <Field id='tts-instructions' label={_('Instructions')}>
-          <textarea
-            id='tts-instructions'
-            className='textarea textarea-sm eink-bordered w-full'
-            rows={3}
-            value={draft.instructions ?? ''}
-            onChange={(e) => update({ instructions: e.target.value })}
-            placeholder={_('Optional, for models that accept a speaking style')}
-          />
-        </Field>
+        {!miniMax && (
+          <Field id='tts-instructions' label={_('Instructions')}>
+            <textarea
+              id='tts-instructions'
+              className='textarea textarea-sm eink-bordered w-full'
+              rows={3}
+              value={draft.instructions ?? ''}
+              onChange={(e) => update({ instructions: e.target.value })}
+              placeholder={_('Optional, for models that accept a speaking style')}
+            />
+          </Field>
+        )}
         {!isMiMoService(draft) && !realtime && (
           <SettingsRow label={_('Format')}>
             <SettingsSelect
