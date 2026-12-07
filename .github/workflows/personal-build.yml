@@ -59,6 +59,10 @@ jobs:
         with:
           targets: ${{ matrix.rust-targets }}
 
+      - name: Allow long paths in Cargo Git checkouts
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: personal-${{ matrix.artifact }}
