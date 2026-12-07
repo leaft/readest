@@ -70,6 +70,8 @@ export const SUPPORTED_BOOK_EXTS = [
   'pdf',
   'txt',
   'md',
+  // A zipped TextBundle; a plain .zip of Markdown comes in under 'zip'.
+  'textpack',
   'html',
   'htm',
   'mhtml',
@@ -448,6 +450,7 @@ export const DEFAULT_BOOK_STYLE: BookStyle = {
   textIndent: 0,
   fullJustification: true,
   hyphenation: true,
+  removeBlankLines: false,
   theme: 'light',
   backgroundTextureId: 'none',
   backgroundOpacity: 0.6,
@@ -557,6 +560,8 @@ export const DEFAULT_VIEW_CONFIG: ViewConfig = {
   readingRulerStyle: 'band',
   readingRulerLineColor: '#808080',
   readingRulerLineThickness: 2,
+
+  xraySpoilerFree: true,
 };
 
 export const DEFAULT_TTS_CONFIG: TTSConfig = {

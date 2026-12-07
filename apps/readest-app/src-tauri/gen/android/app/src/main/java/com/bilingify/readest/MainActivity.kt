@@ -63,6 +63,7 @@ internal class ConsumedKeyTracker {
 class MainActivity : TauriActivity(), KeyDownInterceptor {
     private var wv: WebView? = null
     private val consumedVolumeKeys = ConsumedKeyTracker()
+    private val barrelEraser = StylusBarrelEraser()
     private var interceptVolumeKeysEnabled = false
     private var interceptBackKeyEnabled = false
     private var interceptPageTurnerKeysEnabled = false
@@ -88,6 +89,10 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
         webView.settings.setNeedInitialFocus(false)
         ensureInitialPaint()
         focusWebView()
+        // #8220: a selection-handle drag never reaches dispatchTouchEvent.
+        SelectionMenuSuppressor.onHandleDrag = { dragging ->
+            webView.evaluateJavascript("window.onNativeSelectionHandleDrag?.($dragging)", null)
+        }
     }
 
     // After a cold launch (e.g. a widget tap) nothing holds focus, so the first
@@ -219,7 +224,12 @@ class MainActivity : TauriActivity(), KeyDownInterceptor {
             )
         }
 
-        return super.dispatchTouchEvent(event)
+        val converted = barrelEraser.convert(event) ?: return super.dispatchTouchEvent(event)
+        return try {
+            super.dispatchTouchEvent(converted)
+        } finally {
+            converted.recycle()
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

@@ -62,7 +62,7 @@ export function PublicationCard({
     const authorList = Array.isArray(author) ? author : [author];
 
     return authorList
-      .map((a) => (typeof a === 'string' ? a : a?.name))
+      .map((a) => getOPDSLocalizedText(typeof a === 'string' ? a : a?.name))
       .filter((name): name is string => Boolean(name))
       .map(formatContributorName);
   }, [publication.metadata?.author]);
@@ -137,10 +137,22 @@ export function PublicationCard({
         />
         {selectionMark}
       </span>
+      {/* A carousel keeps these on one line. Each takes its own direction so
+          a title in the other script is cut at its end, as in BookItem. */}
       <span className='block w-full py-3'>
-        <span className='card-title line-clamp-1 text-sm'>{title}</span>
+        <span
+          dir='auto'
+          className='card-title line-clamp-1 text-sm [text-align:-webkit-match-parent] [text-align:match-parent]'
+        >
+          {title}
+        </span>
         {authors && authors.length > 0 && (
-          <span className='text-base-content/70 line-clamp-1 text-xs'>{authors.join(' & ')}</span>
+          <span
+            dir='auto'
+            className='text-base-content/70 line-clamp-1 text-xs [text-align:-webkit-match-parent] [text-align:match-parent]'
+          >
+            {authors.join(' & ')}
+          </span>
         )}
       </span>
     </button>
