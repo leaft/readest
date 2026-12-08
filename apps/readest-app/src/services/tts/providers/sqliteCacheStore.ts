@@ -536,96 +536,56 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     return rows.length > 0;
   }
 
-  // Remove only explicitly downloaded sections. Unpinned loose entries are
-  // the ordinary playback cache and deliberately survive Clear downloads.
-  async clearDownloads(): Promise<void> {
+  // Remove the chosen downloads, preserving sentences shared with other
+  // chapter packs or referenced by the ordinary playback cache.
+  async clearDownloads(sections?: number[]): Promise<void> {
     await this.#ensureSchema();
     await this.#flushTouches();
-    const packs = await this.#db.select<DatabaseRow & { id: number; path: string }>(
-      `SELECT p.id, p.path FROM packs p
-        JOIN pinned_sections ps ON ps.section = p.section
-       WHERE ps.active > 0 OR ps.pinned = 1`,
+    const selection = sections ? JSON.stringify(sections) : null;
+    const selected = await this.#db.select<DatabaseRow & { section: number }>(
+      `SELECT section FROM pinned_sections
+        WHERE (active > 0 OR pinned = 1)
+          AND (? IS NULL OR section IN (SELECT value FROM json_each(?)))`,
+      [selection, selection],
     );
-    // Shared sentences have one entry row per key, adopted by whichever
-    // section packed last, so the row may now live in an unpinned section's
-    // pack. Capture the cleared sections and their keys before the
-    // transaction so their marks can be dropped and entries that only the
-    // cleared sections referenced can be garbage-collected.
-    const clearedSections = (
-      await this.#db.select<DatabaseRow & { section: number }>(
-        'SELECT section FROM pinned_sections WHERE active > 0 OR pinned = 1',
-      )
-    ).map((row) => row.section);
-    const clearedKeys = (
-      await this.#db.select<DatabaseRow & { key: string }>(
-        `SELECT DISTINCT mm.key FROM manifest_marks mm
-           JOIN pinned_sections ps ON ps.section = mm.section
-          WHERE mm.key IS NOT NULL AND (ps.active > 0 OR ps.pinned = 1)`,
-      )
-    ).map((row) => row.key);
-    const sectionPlaceholders = clearedSections.map(() => '?').join(',');
-    try {
-      await this.#db.execute('BEGIN');
-      await this.#db.execute(
-        `DELETE FROM entries WHERE pack_id IN (
-           SELECT p.id FROM packs p
-             JOIN pinned_sections ps ON ps.section = p.section
-            WHERE ps.active > 0 OR ps.pinned = 1
-         )`,
+    if (!selected.length) return;
+    const sectionList = JSON.stringify(selected.map(({ section }) => section));
+    const selectedSections = 'SELECT value FROM json_each(?)';
+    const packs = await this.#db.select<DatabaseRow & { id: number }>(
+      `SELECT id FROM packs WHERE section IN (${selectedSections})`,
+      [sectionList],
+    );
+    const clearSections = async () => {
+      const keys = await this.#db.select<DatabaseRow & { key: string }>(
+        `SELECT DISTINCT key FROM manifest_marks
+          WHERE key IS NOT NULL AND section IN (${selectedSections})`,
+        [sectionList],
       );
-      await this.#db.execute(
-        `DELETE FROM entries WHERE pack_id IS NULL AND key IN (
-           SELECT mm.key FROM manifest_marks mm
-             JOIN pinned_sections ps ON ps.section = mm.section
-            WHERE mm.key IS NOT NULL AND (ps.active > 0 OR ps.pinned = 1)
-         )`,
-      );
-      await this.#db.execute(
-        `DELETE FROM packs WHERE section IN (
-           SELECT section FROM pinned_sections WHERE active > 0 OR pinned = 1
-         )`,
-      );
-      // Cleared sections stop claiming sentences: drop their marks and
-      // manifest so the podcast sheet offers them as not downloaded even
-      // when a shared entry row survives in a warm section's pack.
-      if (clearedSections.length) {
-        await this.#db.execute(
-          `DELETE FROM manifest_marks WHERE section IN (${sectionPlaceholders})`,
-          clearedSections,
-        );
-        await this.#db.execute(
-          `DELETE FROM manifests WHERE section IN (${sectionPlaceholders})`,
-          clearedSections,
-        );
-      }
-      // Entries that only the cleared sections referenced are now
-      // unreachable (owned by a surviving pack or detached): drop them
-      // instead of leaking rows the warm cache will never read. The keys ride
-      // in as one JSON array — a fully downloaded book has one key per
-      // distinct sentence, easily past SQLite's host-parameter cap.
-      if (clearedKeys.length) {
+      await this.#db.execute(`DELETE FROM manifest_marks WHERE section IN (${selectedSections})`, [
+        sectionList,
+      ]);
+      await this.#db.execute(`DELETE FROM manifests WHERE section IN (${selectedSections})`, [
+        sectionList,
+      ]);
+      await this.#db.execute(`DELETE FROM pinned_sections WHERE section IN (${selectedSections})`, [
+        sectionList,
+      ]);
+      if (keys.length) {
         await this.#db.execute(
           `DELETE FROM entries
-            WHERE key IN (SELECT j.value FROM json_each(?) AS j)
-              AND NOT EXISTS (
-                SELECT 1 FROM manifest_marks mm WHERE mm.key = entries.key
-              )`,
-          [JSON.stringify(clearedKeys)],
+            WHERE key IN (SELECT value FROM json_each(?))
+              AND NOT EXISTS (SELECT 1 FROM manifest_marks mm WHERE mm.key = entries.key)`,
+          [JSON.stringify(keys.map(({ key }) => key))],
         );
       }
-      await this.#db.execute('DELETE FROM pinned_sections');
-      await this.#db.execute('COMMIT');
-    } catch (err) {
-      try {
-        await this.#db.execute('ROLLBACK');
-      } catch {
-        // No open transaction to roll back.
-      }
-      throw err;
-    }
-    for (const pack of packs) {
-      await this.#packFs?.remove(pack.path).catch(() => {});
-      await this.#packFs?.remove(packSidecarName(pack.path)).catch(() => {});
+    };
+    if (packs.length) {
+      await this.#transferSharedEntriesOnPackDeletion(
+        packs.map(({ id }) => id),
+        clearSections,
+      );
+    } else {
+      await this.#transaction(clearSections);
     }
   }
 
@@ -1226,17 +1186,21 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   // Runs as one transaction so the cache state is always consistent. File I/O
   // (sidecar reads for candidate offsets, then the pack/sidecar removals)
   // happens OUTSIDE the transaction, mirroring the existing self-heal pattern.
-  async #transferSharedEntriesOnPackDeletion(packIds: number[]): Promise<void> {
+  async #transferSharedEntriesOnPackDeletion(
+    packIds: number[],
+    complete?: () => Promise<void>,
+  ): Promise<void> {
     const packFs = this.#packFs;
-    const packPlaceholders = packIds.map(() => '?').join(',');
+    const packList = JSON.stringify(packIds);
+    const selectedPacks = 'SELECT value FROM json_each(?)';
 
     // The pack rows being removed: we need their paths for file cleanup.
     // Candidate selection and sidecar reads below run OUTSIDE the transaction
     // (file I/O must not sit inside it), so the transfer UPDATE re-validates
     // each candidate pack still exists before repointing entries at it.
     const packRows = await this.#db.select<DatabaseRow & { id: number; path: string }>(
-      `SELECT id, path FROM packs WHERE id IN (${packPlaceholders})`,
-      packIds,
+      `SELECT id, path FROM packs WHERE id IN (${selectedPacks})`,
+      [packList],
     );
 
     // Candidates: for each key currently owned by one of the deleted packs,
@@ -1266,11 +1230,11 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
           LEFT JOIN pinned_sections ps ON ps.section = p.section
          WHERE EXISTS (
                  SELECT 1 FROM entries e
-                  WHERE e.key = mm.key AND e.pack_id IN (${packPlaceholders})
+                  WHERE e.key = mm.key AND e.pack_id IN (${selectedPacks})
                )
-           AND p.id NOT IN (${packPlaceholders})
+           AND p.id NOT IN (${selectedPacks})
        ) ORDER BY key, rn`,
-      [...packIds, ...packIds],
+      [packList, packList],
     );
 
     // Resolve offsets/lengths from each candidate pack's sidecar, caching the
@@ -1368,8 +1332,8 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
         `UPDATE entries
             SET pack_id = NULL, audio = NULL, size = 0,
                 pack_offset = NULL, pack_length = NULL
-          WHERE pack_id IN (${packPlaceholders})`,
-        packIds,
+          WHERE pack_id IN (${selectedPacks})`,
+        [packList],
       );
 
       // Reflect the new active references so a freshly-receiving pack is not
@@ -1384,7 +1348,8 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       }
 
       // Drop the evicted packs (their entry rows are already gone or moved).
-      await this.#db.execute(`DELETE FROM packs WHERE id IN (${packPlaceholders})`, packIds);
+      await this.#db.execute(`DELETE FROM packs WHERE id IN (${selectedPacks})`, [packList]);
+      await complete?.();
     });
 
     // File cleanup runs after COMMIT (matches the self-heal pattern).

@@ -131,10 +131,11 @@ export class TTSDownloadManager {
     void this.processQueue();
   }
 
-  // Empty a book's queue: aborts its active download and drops every row.
-  // Used by the "Cancel all" toggle and on book deletion.
-  async removeBook(bookHash: string): Promise<void> {
+  // Remove a book's queued downloads, or only the rows that overlap the
+  // selected sections. Pause other attempts before the library edits the DB.
+  async removeBook(bookHash: string, sections?: number[]): Promise<void> {
     this.#ensureLoaded();
+    if (sections) this.detachController(bookHash);
     const store = useTTSDownloadStore.getState();
     const unsettledAttempts = [...(this.#unsettledDownloads.get(bookHash) ?? [])];
     for (const active of unsettledAttempts) {
@@ -145,6 +146,9 @@ export class TTSDownloadManager {
       void this.#cancelActive(active);
     }
     for (const item of store.itemsForBook(bookHash)) {
+      if (sections && !sections.some((s) => s >= item.startSection && s < item.endSection)) {
+        continue;
+      }
       this.#clearRetryWait(item.id);
       store.removeItem(item.id);
     }

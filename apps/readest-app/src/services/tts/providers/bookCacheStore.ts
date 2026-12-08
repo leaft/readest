@@ -15,6 +15,7 @@ import type { BookDataListings } from '@/services/sync/bookData/engine';
 import type { BookDataDestination } from '@/services/sync/bookData/types';
 import type { DatabaseService } from '@/types/database';
 import type { AppService, BaseDir } from '@/types/system';
+import type { SectionCacheStatus } from '../downloadChapters';
 import type { TTSCacheEntry, TTSCacheStore } from './cache';
 import { sweepTTSCaches, touchTTSCacheMeta } from './cacheSweep';
 import { createOpfsPackFs } from './opfsPackFs';
@@ -640,32 +641,48 @@ export const listBookTTSDownloads = async (appService: AppService) => {
   return downloads;
 };
 
-// Delete pinned offline audio when a book leaves the local library, including
-// deletion paths that run without a live reader/controller (sync and purge).
-// Open the existing database directly so cleanup does not trigger normal
-// cache-open side effects such as pack sync or a cross-book sweep.
-export const clearBookTTSDownloads = async (
+// Read or remove existing downloads without starting a reader or syncing packs.
+const withOfflineAudioStore = async <T>(
   appService: AppService,
   bookHash: string,
-): Promise<void> => {
+  operation: (store: SqliteTTSCacheStore) => Promise<T>,
+): Promise<T | undefined> => {
   const dir = `${TTS_ROOT}/${bookHash}`;
   const dbPath = `${dir}/cache.db`;
   const base = ttsStorageBase();
   if (base === 'Data') await migrateNativeTTSStorage(appService, dir);
-  if (!(await appService.databaseExists(dbPath, base))) {
-    await appService.deleteFile(`${dir}/${DOWNLOADS_MARKER}`, base).catch(() => {});
-    return;
-  }
+  if (!(await appService.databaseExists(dbPath, base))) return undefined;
 
   const packFs = await preparePackStorage(appService, dir, base);
   const db = await appService.openDatabase('tts-cache', dbPath, base);
   const budgetBytes = Math.max(1, getTTSCacheConfig().budgetMB * 1024 * 1024);
   const store = new SqliteTTSCacheStore(db, { budgetBytes, packFs });
   try {
-    await store.clearDownloads();
-    await store.flush();
+    return await operation(store);
   } finally {
     await db.close();
   }
-  await appService.deleteFile(`${dir}/${DOWNLOADS_MARKER}`, base).catch(() => {});
+};
+
+export const readBookTTSDownloadStatuses = async (
+  appService: AppService,
+  bookHash: string,
+): Promise<Map<number, SectionCacheStatus>> =>
+  (await withOfflineAudioStore(appService, bookHash, (store) => store.getSectionStatuses())) ??
+  new Map();
+
+export const clearBookTTSDownloads = async (
+  appService: AppService,
+  bookHash: string,
+  sections?: number[],
+): Promise<void> => {
+  const remaining = await withOfflineAudioStore(appService, bookHash, async (store) => {
+    await store.clearDownloads(sections);
+    return store.hasDownloads();
+  });
+  if (!remaining) {
+    await appService
+      .deleteFile(`${TTS_ROOT}/${bookHash}/${DOWNLOADS_MARKER}`, ttsStorageBase())
+      .catch(() => {});
+  }
 };

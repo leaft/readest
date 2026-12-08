@@ -1239,9 +1239,13 @@ export class TTSController extends EventTarget {
     return new TTSDownloader(enumerator, client);
   }
 
-  // Per-section download status keyed by section index, for the podcast UI.
+  getOfflineAudioStatuses() {
+    return this.#downloadClient().getSectionCacheStatuses();
+  }
+
+  // Per-section download status for the voice selected in the reader.
   async getSectionCacheStatuses(sections?: number[]) {
-    const statuses = await this.#downloadClient().getSectionCacheStatuses();
+    const statuses = await this.getOfflineAudioStatuses();
     const downloader = this.getTTSDownloader();
     const selected = sections ?? [...statuses.keys()];
     for (const section of selected) {

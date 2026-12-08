@@ -119,6 +119,15 @@ describe('TTSDownloadManager', () => {
     expect(downloader.download.mock.calls[1]![0]).toEqual([0]);
   });
 
+  test('removing one offline chapter keeps other queued chapters', async () => {
+    const manager = new TTSDownloadManager();
+    manager.queueAll('book', [chapter('a', 0, 2), chapter('b', 2, 4)]);
+    await manager.removeBook('book', [1]);
+    const state = useTTSDownloadStore.getState();
+    expect(state.itemForChapter('book', 'a')).toBeUndefined();
+    expect(state.itemForChapter('book', 'b')?.status).toBe('pending');
+  });
+
   test('an incomplete chapter blocks its successor until the user skips it', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {

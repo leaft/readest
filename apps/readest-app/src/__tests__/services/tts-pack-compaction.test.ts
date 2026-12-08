@@ -266,6 +266,24 @@ describe('SqliteTTSCacheStore pack compaction', () => {
     expect(await store.compact()).toBe(0);
   });
 
+  test('deleting one download keeps the next chapter and its shared sentence playable', async () => {
+    await store.beginDownloadSections([1, 2]);
+    await cacheSection(2, ['b1', 'b2'], ['shared', 'retained']);
+    await store.compact();
+    await cacheSection(1, ['a1', 'a2'], ['shared', 'removed']);
+    await store.compact();
+    await store.completeDownloadSections([1, 2]);
+
+    await store.clearDownloads([1]);
+
+    expect(await store.hasDownloads()).toBe(true);
+    expect((await store.getSectionStatuses()).get(1)).toBeUndefined();
+    expect((await store.getSectionStatuses()).get(2)).toMatchObject({ packed: true, pinned: true });
+    expect(await store.get('shared')).not.toBeNull();
+    expect(await store.get('retained')).not.toBeNull();
+    expect(await store.get('removed')).toBeNull();
+  });
+
   test('a new voice adds its own durable pack even when the marks are unchanged', async () => {
     await cacheSection(3, ['m1'], ['voice-a']);
     await store.compact();
