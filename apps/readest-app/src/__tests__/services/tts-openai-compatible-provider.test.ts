@@ -14,6 +14,7 @@ import {
   SpeechSynthesisPermanentError,
 } from '@/services/tts/providers/types';
 import type { CustomTTSService } from '@/types/customTTS';
+import { CachingProvider, computeTTSCacheKey } from '@/services/tts/providers/cache';
 
 const service = (overrides: Partial<CustomTTSService> = {}): CustomTTSService => ({
   id: 's1',
@@ -65,6 +66,28 @@ describe('OpenAICompatibleSpeechProvider', () => {
       () => services,
       async () => allowed,
     );
+  });
+
+  it('plays a legacy MiniMax route from disk after changing to the preset URL', async () => {
+    services = [service({ baseUrl: 'https://api.minimax.cn/v1', model: 'speech-2.8-turbo' })];
+    const request = req('s1:male-qn-qingse');
+    const scope = JSON.stringify(['https://api.minimax.cn/v1/t2a_v2', 'speech-2.8-turbo', null]);
+    const key = computeTTSCacheKey(`${provider.id}#${scope}`, request);
+    const audio = new Uint8Array([1, 2, 3]).buffer;
+    const store = {
+      get: vi.fn(async (id: string) => (id === key ? { audio, boundaries: [] } : null)),
+      put: vi.fn(),
+      cachedKeys: vi.fn(async (keys: string[]) => new Set(keys.includes(key) ? [key] : [])),
+    };
+    const cached = new CachingProvider(provider, store);
+    expect(await cached.cachedSentences(0, [{ ordinal: 0, req: request }], false)).toEqual(
+      new Set([0]),
+    );
+    expect(
+      await cached.cachedSentences(0, [{ ordinal: 0, req: req('s1:female-shaonv') }], false),
+    ).toEqual(new Set());
+    expect((await cached.synthesize(request, new AbortController().signal)).audio).toEqual(audio);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('lists the voices each service reports, namespaced by service id', async () => {

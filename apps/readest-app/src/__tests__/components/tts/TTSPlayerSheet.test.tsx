@@ -941,6 +941,8 @@ describe('TTSPlayerSheet', () => {
     expect(screen.getByText('1 of 1 downloaded')).toBeTruthy();
     fireEvent.click(row);
     expect(screen.getByText('chapters-view')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+    expect(props.onTogglePlay).toHaveBeenCalledOnce();
     expect(routerPush).not.toHaveBeenCalled();
   });
 
@@ -966,6 +968,21 @@ describe('TTSPlayerSheet', () => {
     fireEvent.click(screen.getByLabelText('Offline Audio'));
     expect(routerPush).toHaveBeenCalledWith(expect.stringContaining('/auth?redirect='));
     expect(screen.queryByText('chapters-view')).toBeNull();
+  });
+
+  test('offline audio opens without an account in a self-hosted build', () => {
+    vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', 'true');
+    try {
+      mockAuth.user = null;
+      mockQuota.userProfilePlan = undefined;
+      render(<TTSPlayerSheet {...makeProps({ downloads: makeDownloads() })} />);
+      expect(screen.queryByText('Premium')).toBeNull();
+      fireEvent.click(screen.getByLabelText('Offline Audio'));
+      expect(screen.getByText('chapters-view')).toBeTruthy();
+      expect(routerPush).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   // Books with recorded narration (EPUB 3 Media Overlays) surface the narrator

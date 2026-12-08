@@ -119,7 +119,25 @@ describe('TTSDownloadManager', () => {
     expect(downloader.download.mock.calls[1]![0]).toEqual([0]);
   });
 
-  test('retries a failed chapter 3 times, waiting longer each time, then shows it failed', async () => {
+  test('an incomplete chapter blocks its successor until the user skips it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { downloader, controller } = makeController();
+      downloader.download.mockResolvedValueOnce({ completed: [], skipped: [0], synthesized: 0 });
+      const manager = new TTSDownloadManager();
+      manager.queueAll('book', [chapter('a', 0, 1), chapter('b', 1, 2)]);
+      manager.attachController('book', () => controller);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(downloader.download.mock.calls.map(([sections]) => sections)).toEqual([[0]]);
+      manager.cancelItem('book:a');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(downloader.download.mock.calls.map(([sections]) => sections)).toEqual([[0], [1]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('retries a failed chapter 5 times, waiting longer each time, then shows it failed', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       const { downloader, controller } = makeController();
@@ -132,17 +150,17 @@ describe('TTSDownloadManager', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(downloader.download).toHaveBeenCalledTimes(1);
       expect(item()?.status).toBe('pending');
-      await vi.advanceTimersByTimeAsync(9_999);
+      await vi.advanceTimersByTimeAsync(1_999);
       expect(downloader.download).toHaveBeenCalledTimes(1);
       await vi.advanceTimersByTimeAsync(1);
       expect(downloader.download).toHaveBeenCalledTimes(2);
-      await vi.advanceTimersByTimeAsync(20_000);
-      expect(downloader.download).toHaveBeenCalledTimes(3);
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(downloader.download).toHaveBeenCalledTimes(4);
+      for (const [index, delay] of [4_000, 8_000, 16_000, 30_000].entries()) {
+        await vi.advanceTimersByTimeAsync(delay);
+        expect(downloader.download).toHaveBeenCalledTimes(index + 3);
+      }
       expect(item()).toMatchObject({ status: 'failed', error: 'offline' });
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(downloader.download).toHaveBeenCalledTimes(4);
+      expect(downloader.download).toHaveBeenCalledTimes(6);
     } finally {
       vi.useRealTimers();
     }
@@ -527,7 +545,7 @@ describe('TTSDownloadManager', () => {
       manager.queueChapter('book', chapter('a', 0, 1));
 
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(downloader.download).toHaveBeenCalledTimes(4);
+      expect(downloader.download).toHaveBeenCalledTimes(6);
       expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')?.status).toBe('failed');
       expect(cancelDownloadSections).toHaveBeenCalledWith([0]);
     } finally {
@@ -553,6 +571,28 @@ describe('TTSDownloadManager', () => {
     await vi.waitFor(() =>
       expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')).toBeUndefined(),
     );
+  });
+
+  test('preserves the actual progress of an incomplete section', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { downloader, controller } = makeController();
+      downloader.download.mockImplementation(async (_sections, report) => {
+        report?.({ sectionIndex: 0, total: 2, done: 1, synthesized: 1 });
+        report?.({ sectionIndex: 1, total: 1, done: 1, synthesized: 1 });
+        return { completed: [1], skipped: [0], synthesized: 2 };
+      });
+      const manager = new TTSDownloadManager();
+      manager.attachController('book', () => controller);
+      manager.queueChapter('book', chapter('a', 0, 2));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')).toMatchObject({
+        done: 2,
+        total: 3,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test('aggregates sentence progress across a chapter sections', async () => {

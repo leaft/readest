@@ -800,6 +800,7 @@ export class BufferedTTSClient implements TTSClient {
   async cachedSentences(
     section: number,
     sentences: { ordinal: number; lang: string; text: string }[],
+    record = true,
   ): Promise<Set<number>> {
     if (!(this.provider instanceof CachingProvider)) return new Set();
     const reqs = [];
@@ -807,7 +808,7 @@ export class BufferedTTSClient implements TTSClient {
       const voice = await this.getVoiceIdFromLang(lang);
       reqs.push({ ordinal, req: { lang, text, voice, pitch: this.#pitch } });
     }
-    return this.provider.cachedSentences(section, reqs);
+    return this.provider.cachedSentences(section, reqs, record);
   }
 
   // Synthesize one sentence into the cache (a hit is a no-op) and record its

@@ -61,6 +61,22 @@ describe('TTSDownloader', () => {
     expect(result.completed).toEqual([2]);
   });
 
+  test('warms two non-windowed sentences concurrently', async () => {
+    enumerated[0] = [sentence(0, 'a'), sentence(1, 'b'), sentence(2, 'c')];
+    const releases: (() => void)[] = [];
+    vi.mocked(warmer.warmSentence).mockImplementation(async () => {
+      await new Promise<void>((resolve) => releases.push(resolve));
+      return true;
+    });
+    const pending = new TTSDownloader(enumerator, warmer).download([0]);
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    releases[0]!();
+    await vi.waitFor(() => expect(releases).toHaveLength(3));
+    releases[1]!();
+    releases[2]!();
+    expect((await pending).completed).toEqual([0]);
+  });
+
   test('processes multiple sections and reports per-section totals', async () => {
     enumerated[0] = [sentence(0, 'a')];
     enumerated[1] = [sentence(0, 'x'), sentence(1, 'y')];
@@ -220,14 +236,15 @@ describe('TTSDownloader', () => {
 
   test('a fatal synthesis failure (quota) ends the whole download', async () => {
     const { SpeechSynthesisFatalError } = await import('@/services/tts/providers/types');
-    enumerated[0] = [sentence(0, 'A.'), sentence(1, 'B.')];
-    enumerated[1] = [sentence(0, 'C.')];
+    enumerated[0] = [sentence(0, 'A.'), sentence(1, 'B.'), sentence(2, 'C.')];
+    enumerated[1] = [sentence(0, 'D.')];
     vi.mocked(warmer.warmSentence).mockRejectedValueOnce(
       new SpeechSynthesisFatalError('DAILY_QUOTA_EXCEEDED'),
     );
     await expect(new TTSDownloader(enumerator, warmer).download([0, 1])).rejects.toThrow(
       'DAILY_QUOTA_EXCEEDED',
     );
-    expect(warmer.warmSentence).toHaveBeenCalledTimes(1);
+    expect(warmer.warmSentence).toHaveBeenCalledTimes(2);
+    expect(enumerator.enumerateSection).toHaveBeenCalledExactlyOnceWith(0);
   });
 });

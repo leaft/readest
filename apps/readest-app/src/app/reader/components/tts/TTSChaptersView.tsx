@@ -153,6 +153,16 @@ const TTSChaptersView: React.FC<TTSChaptersViewProps> = ({
                   </span>
                 )}
               </div>
+              {isFailed && (
+                <button
+                  type='button'
+                  className='btn btn-ghost btn-sm touch-target'
+                  disabled={clearing}
+                  onClick={() => cancelChapter(chapter)}
+                >
+                  {_('Skip')}
+                </button>
+              )}
               <DownloadBadge
                 status={status}
                 active={isActive}

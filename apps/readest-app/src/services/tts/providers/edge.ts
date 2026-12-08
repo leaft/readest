@@ -24,14 +24,19 @@ export class EdgeSpeechProvider implements SpeechProvider {
   // goes through the authenticated proxy route. The Edge client owns the
   // fallback policy (auth state lives there); the provider just takes the
   // protocol to probe with.
-  async init(protocol: EDGE_TTS_PROTOCOL = 'wss'): Promise<boolean> {
+  configure(protocol: EDGE_TTS_PROTOCOL): void {
     this.#tts = new EdgeSpeechTTS(protocol);
+  }
+
+  async init(protocol: EDGE_TTS_PROTOCOL = 'wss'): Promise<boolean> {
+    const tts = new EdgeSpeechTTS(protocol);
+    this.#tts = tts;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       // Initialization gates every engine and the player controls. In
       // particular, a native WebSocket can hang before its audio timer starts.
       return await Promise.race([
-        this.#tts
+        tts
           .create({
             lang: 'en',
             text: 'test',

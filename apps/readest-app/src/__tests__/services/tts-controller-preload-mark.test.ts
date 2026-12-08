@@ -44,7 +44,9 @@ vi.mock('@/services/tts/WebSpeechClient', () => ({
 vi.mock('@/services/tts/EdgeTTSClient', () => ({
   DEFAULT_SENTENCE_GAP_SEC: 0.15,
   EdgeTTSClient: vi.fn().mockImplementation(function (this: Record<string, unknown>) {
-    Object.assign(this, makeMockClient('edge-tts'));
+    Object.assign(this, makeMockClient('edge-tts'), {
+      getSectionCacheStatuses: vi.fn().mockResolvedValue(new Map()),
+    });
   }),
 }));
 vi.mock('@/services/tts/NativeTTSClient', () => ({

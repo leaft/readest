@@ -124,6 +124,14 @@ export class CachingProvider implements SpeechProvider {
     return computeTTSCacheKey(scope ? `${this.#inner.id}#${scope}` : this.#inner.id, req);
   }
 
+  #keys(req: SpeechSynthesisRequest): string[] {
+    const keys = [this.#key(req)];
+    for (const scope of this.#inner.legacyCacheScopes?.(req) ?? []) {
+      keys.push(computeTTSCacheKey(`${this.#inner.id}#${scope}`, req));
+    }
+    return [...new Set(keys)];
+  }
+
   get label(): string {
     return this.#inner.label;
   }
@@ -190,7 +198,7 @@ export class CachingProvider implements SpeechProvider {
     const cachedKeys =
       this.#store.cachedKeys && !options?.onDelivered
         ? await this.#store
-            .cachedKeys(reqs.map((req) => this.#key(req)))
+            .cachedKeys(reqs.flatMap((req) => this.#keys(req)))
             .catch(() => new Set<string>()) // Unreadable store: treat as uncached.
         : null;
     for (const req of reqs) {
@@ -202,10 +210,11 @@ export class CachingProvider implements SpeechProvider {
         continue;
       }
       if (cachedKeys) {
-        if (this.#recent.has(key) || cachedKeys.has(key)) continue;
+        if (this.#recent.has(key) || this.#keys(req).some((candidate) => cachedKeys.has(candidate)))
+          continue;
       } else {
         try {
-          const cached = this.#recent.get(key) ?? (await this.#store.get(key));
+          const cached = this.#recent.get(key) ?? (await this.#readStored(req));
           if (cached) {
             this.#remember(key, cached);
             options?.onDelivered?.(req, { audio: cached.audio, boundaries: cached.boundaries });
@@ -262,7 +271,7 @@ export class CachingProvider implements SpeechProvider {
     const recent = this.#recent.get(key);
     if (recent) return this.#served(req, recent);
     try {
-      const cached = await this.#store.get(key);
+      const cached = await this.#readStored(req);
       if (cached) {
         this.#remember(key, cached);
         return this.#served(req, cached);
@@ -282,6 +291,14 @@ export class CachingProvider implements SpeechProvider {
       console.warn('TTS cache write failed; continuing uncached', err);
     }
     return result;
+  }
+
+  async #readStored(req: SpeechSynthesisRequest): Promise<TTSCacheEntry | null> {
+    for (const key of this.#keys(req)) {
+      const cached = await this.#store.get(key);
+      if (cached) return cached;
+    }
+    return null;
   }
 
   // A synced pack arrived after these sentences' own lookups missed: the
@@ -312,18 +329,19 @@ export class CachingProvider implements SpeechProvider {
   async cachedSentences(
     section: number,
     sentences: { ordinal: number; req: SpeechSynthesisRequest }[],
+    record = true,
   ): Promise<Set<number>> {
-    if (this.#inner.cacheable === false || !this.#store.cachedKeys || !this.#store.recordMarkKeys) {
+    if (this.#inner.cacheable === false || !this.#store.cachedKeys) {
       return new Set();
     }
-    const keyed = sentences.map(({ ordinal, req }) => ({
-      ordinal,
-      key: this.#key(req),
-    }));
+    const keyed = sentences.map(({ ordinal, req }) => ({ ordinal, keys: this.#keys(req) }));
     try {
-      const stored = await this.#store.cachedKeys(keyed.map(({ key }) => key));
-      const hits = keyed.filter(({ key }) => stored.has(key));
-      if (hits.length) await this.#store.recordMarkKeys(section, hits);
+      const stored = await this.#store.cachedKeys(keyed.flatMap(({ keys }) => keys));
+      const hits = keyed.flatMap(({ ordinal, keys }) => {
+        const key = keys.find((candidate) => stored.has(candidate));
+        return key ? [{ ordinal, key }] : [];
+      });
+      if (record && hits.length) await this.#store.recordMarkKeys?.(section, hits);
       return new Set(hits.map(({ ordinal }) => ordinal));
     } catch {
       // Unreadable store: synthesize as if nothing were cached.
@@ -342,10 +360,14 @@ export class CachingProvider implements SpeechProvider {
   // record its cache key so the section can compact once fully covered.
   async recordMark(section: number, ordinal: number, req: SpeechSynthesisRequest): Promise<void> {
     if (this.#inner.cacheable === false) return;
-    const key = this.#key(req);
-    await this.#store.recordMarkKey?.(section, ordinal, key).catch((err) => {
+    try {
+      const keys = this.#keys(req);
+      const stored = keys.length > 1 ? await this.#store.cachedKeys?.(keys) : undefined;
+      const key = keys.find((candidate) => stored?.has(candidate)) ?? keys[0]!;
+      await this.#store.recordMarkKey?.(section, ordinal, key);
+    } catch (err) {
       console.warn('TTS cache mark recording failed', err);
-    });
+    }
   }
 
   async beginDownloadSections(sections: number[]): Promise<void> {

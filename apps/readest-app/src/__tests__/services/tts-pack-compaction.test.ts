@@ -266,6 +266,16 @@ describe('SqliteTTSCacheStore pack compaction', () => {
     expect(await store.compact()).toBe(0);
   });
 
+  test('a new voice adds its own durable pack even when the marks are unchanged', async () => {
+    await cacheSection(3, ['m1'], ['voice-a']);
+    await store.compact();
+    await cacheSection(3, ['m1'], ['voice-b']);
+    expect((await store.getSectionStatuses()).get(3)?.packed).toBe(false);
+    expect(await store.compact()).toBe(1);
+    expect((await store.getSectionStatuses()).get(3)?.packed).toBe(true);
+    expect((await packFs.list()).filter((name) => name.endsWith('.mp3'))).toHaveLength(2);
+  });
+
   test('a lost pack file self-heals to a miss instead of failing', async () => {
     await cacheSection(3, ['m1'], ['k1']);
     await store.compact();
@@ -283,11 +293,11 @@ describe('SqliteTTSCacheStore pack compaction', () => {
     await store.completeDownloadSections([3]);
     packFs.files.clear();
 
-    expect(await store.get('k1')).toBeNull();
     expect((await store.getSectionStatuses()).get(3)).toMatchObject({
       packed: false,
       pinned: true,
     });
+    expect(await store.get('k1')).toBeNull();
   });
 
   test('evicting under pressure removes the oldest pack with its entries and file', async () => {

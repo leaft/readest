@@ -5,7 +5,7 @@
 // when a book's cache opens; every failure is swallowed — housekeeping must
 // never affect playback.
 
-import type { AppService } from '@/types/system';
+import type { AppService, BaseDir } from '@/types/system';
 
 const TTS_CACHE_ROOT = 'tts-cache';
 const META_FILE = 'meta.json';
@@ -19,11 +19,12 @@ const RECENT_USE_GRACE_MS = 10 * 60 * 1000;
 export const touchTTSCacheMeta = async (
   appService: AppService,
   bookHash: string,
+  base: BaseDir = 'Cache',
 ): Promise<void> => {
   try {
     await appService.writeFile(
       `${TTS_CACHE_ROOT}/${bookHash}/${META_FILE}`,
-      'Cache',
+      base,
       JSON.stringify({ lastUsedAt: Date.now() }),
     );
   } catch {
@@ -36,16 +37,17 @@ export const sweepTTSCaches = async (
   activeBookHash: string,
   budgetBytes: number,
   now: () => number = Date.now,
+  base: BaseDir = 'Cache',
 ): Promise<void> => {
   try {
     // Recursive listing with sizes; paths are host-separator relative paths
     // like `<hash>/packs/3-abcd1234.mp3` (backslashes on Windows).
-    const files = await appService.readDirectory(TTS_CACHE_ROOT, 'Cache');
+    const files = await appService.readDirectory(TTS_CACHE_ROOT, base);
     const books = new Map<string, { size: number; pinned: boolean }>();
     for (const file of files) {
       const parts = file.path.split(/[/\\]/);
       const hash = parts[0];
-      if (!hash) continue;
+      if (!hash || hash.includes('.migrating-')) continue;
       const book = books.get(hash) ?? { size: 0, pinned: false };
       book.size += file.size;
       if (parts.at(-1) === DOWNLOADS_MARKER) book.pinned = true;
@@ -61,7 +63,7 @@ export const sweepTTSCaches = async (
       try {
         const raw = (await appService.readFile(
           `${TTS_CACHE_ROOT}/${hash}/${META_FILE}`,
-          'Cache',
+          base,
           'text',
         )) as string;
         const parsed = JSON.parse(raw) as { lastUsedAt?: number };
@@ -77,7 +79,7 @@ export const sweepTTSCaches = async (
     for (const candidate of candidates) {
       if (total <= budgetBytes) break;
       try {
-        await appService.deleteDir(`${TTS_CACHE_ROOT}/${candidate.hash}`, 'Cache', true);
+        await appService.deleteDir(`${TTS_CACHE_ROOT}/${candidate.hash}`, base, true);
         total -= candidate.size;
       } catch (err) {
         console.warn('TTS cache sweep failed to delete', candidate.hash, err);

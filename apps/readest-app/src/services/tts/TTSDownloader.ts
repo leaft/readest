@@ -54,7 +54,11 @@ export interface CacheWarmer {
   ): Promise<boolean>;
   // The ordinals of this section's sentences already in the cache, with
   // their marks recorded (in a few queries for the whole section).
-  cachedSentences?(section: number, sentences: DownloadableSentence[]): Promise<Set<number>>;
+  cachedSentences?(
+    section: number,
+    sentences: DownloadableSentence[],
+    record?: boolean,
+  ): Promise<Set<number>>;
 }
 
 export interface SectionDownloadProgress {
@@ -72,6 +76,8 @@ export interface DownloadResult {
   synthesized: number;
 }
 
+const SENTENCE_DOWNLOAD_CONCURRENCY = 2;
+
 export class TTSDownloader {
   #enumerator: SectionEnumerator;
   #warmer: CacheWarmer;
@@ -79,6 +85,13 @@ export class TTSDownloader {
   constructor(enumerator: SectionEnumerator, warmer: CacheWarmer) {
     this.#enumerator = enumerator;
     this.#warmer = warmer;
+  }
+
+  async inspectSection(section: number): Promise<{ total: number; recorded: number } | null> {
+    const sentences = await this.#enumerator.enumerateSection(section);
+    if (!sentences) return null;
+    const cached = await this.#warmer.cachedSentences?.(section, sentences, false);
+    return { total: sentences.length, recorded: cached?.size ?? 0 };
   }
 
   async download(
@@ -133,22 +146,26 @@ export class TTSDownloader {
       );
 
       let failed = false;
-      let aborted = false;
-      if (windowed) {
-        // Windows run several at a time and may finish in any order: wait on
-        // every sentence at once, so progress moves as soon as any window is
-        // done.
-        const results = await Promise.all(missing.map(warm));
-        aborted = !!signal?.aborted;
-        failed = results.includes(false);
-      } else {
-        for (const s of missing) {
-          if (signal?.aborted) {
-            aborted = true;
-            break;
-          }
-          if (!(await warm(s))) failed = true;
-        }
+      let next = 0;
+      const workers = windowed
+        ? missing.map(warm)
+        : Array.from(
+            { length: Math.min(missing.length, SENTENCE_DOWNLOAD_CONCURRENCY) },
+            async () => {
+              while (!signal?.aborted && next < missing.length) {
+                const sentence = missing[next++]!;
+                try {
+                  if (!(await warm(sentence))) failed = true;
+                } catch (err) {
+                  next = missing.length;
+                  throw err;
+                }
+              }
+            },
+          );
+      for (const result of await Promise.allSettled(workers)) {
+        if (result.status === 'rejected') throw result.reason;
+        if (result.value === false) failed = true;
       }
 
       // Compact whatever completed. A section left partial by an abort or an
@@ -156,7 +173,7 @@ export class TTSDownloader {
       // later run; compacting is still safe and cheap.
       await this.#warmer.compactCache();
       synthesizedTotal += synthesized;
-      if (aborted) break;
+      if (signal?.aborted) break;
       if (failed) skipped.push(sectionIndex);
       else completed.push(sectionIndex);
     }

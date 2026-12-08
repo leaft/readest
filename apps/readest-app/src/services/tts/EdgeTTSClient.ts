@@ -46,6 +46,13 @@ export class EdgeTTSClient extends BufferedTTSClient {
 
   override async init(_protocol: EDGE_TTS_PROTOCOL = 'wss'): Promise<boolean> {
     this.voices = await this.#edgeProvider.getAllVoices();
+    if (isTauriAppPlatform() && this.provider instanceof CachingProvider) {
+      // Native Edge has a single transport. Opening the player only needs
+      // the local voice catalog; a cache miss will make the first request.
+      this.#edgeProvider.configure('wss');
+      this.initialized = true;
+      return true;
+    }
     // The free wss transport is intermittently blocked in browsers;
     // authenticated users fall back to the https proxy route. On Tauri the
     // native WebSocket (with full headers) is the only Edge transport — a

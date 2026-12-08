@@ -215,7 +215,7 @@ const TTSPlayerSheet = ({
   // resolved plan without the feature. Suppress it while a signed-in user's
   // plan is still loading so it never flashes at an entitled user.
   const premiumBadge =
-    !user || (userProfilePlan !== undefined && !isDownloadPremium) ? _('Premium') : undefined;
+    !isDownloadPremium && (!user || userProfilePlan !== undefined) ? _('Premium') : undefined;
 
   // A book can carry a coverImageUrl that no longer resolves (cover never
   // extracted, file pruned). A broken <img> still occupies its h-32 box, so
@@ -895,11 +895,25 @@ const TTSPlayerSheet = ({
         </div>
       )}
       {view === 'chapters' && (
-        <TTSChaptersView
-          downloads={downloads}
-          activeSectionIndex={activeSectionIndex}
-          isEink={isEink}
-        />
+        <div className='flex w-full flex-col'>
+          <div className='flex justify-center pb-2'>
+            <button
+              type='button'
+              className='btn btn-contrast btn-circle touch-target'
+              aria-label={isPlaying ? _('Pause') : _('Play')}
+              aria-busy={buffering}
+              onClick={onTogglePlay}
+              disabled={!clientsReady}
+            >
+              {isPlaying ? <MdOutlinePause size={iconSize24} /> : <MdPlayArrow size={iconSize24} />}
+            </button>
+          </div>
+          <TTSChaptersView
+            downloads={downloads}
+            activeSectionIndex={activeSectionIndex}
+            isEink={isEink}
+          />
+        </div>
       )}
       {view === 'speed' && (
         <div className='flex w-full flex-col items-center gap-4 pb-4 pt-2'>

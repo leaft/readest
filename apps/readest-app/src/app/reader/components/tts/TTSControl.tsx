@@ -39,6 +39,7 @@ const TTSControl: React.FC<TTSControlProps> = ({ bookKey, gridInsets }) => {
     tts.getController,
     showPlayerSheet,
     tts.ttsClientsInited,
+    tts.voiceId,
   );
   const activeSectionIndex = tts.ttsSectionIndex;
 

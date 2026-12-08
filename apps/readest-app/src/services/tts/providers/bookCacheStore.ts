@@ -1,12 +1,12 @@
 // Per-book persistent TTS cache binding (see the design doc
 // .agents/plans/2026-07-13-tts-cache-sqlite-packs.md): each book gets its
-// own database under Cache/tts-cache/<book_hash>/, opened lazily on the
+// own database under tts-cache/<book_hash>/, opened lazily on the
 // first synthesize of a TTS session and closed when the client shuts down.
 // Every failure path degrades to "no cache": playback must never depend on
 // the cache working.
 //
 // The store also gets a pack filesystem so fully cached sections compact
-// into one MP3 pack file each: plugin-fs under AppCache on Tauri platforms,
+// into one audio pack file each: app data on Tauri platforms,
 // OPFS in the browser (where supported). Compaction runs debounced after
 // manifest updates and once more at session close.
 
@@ -14,7 +14,7 @@ import { isTauriAppPlatform } from '@/services/environment';
 import type { BookDataListings } from '@/services/sync/bookData/engine';
 import type { BookDataDestination } from '@/services/sync/bookData/types';
 import type { DatabaseService } from '@/types/database';
-import type { AppService } from '@/types/system';
+import type { AppService, BaseDir } from '@/types/system';
 import type { TTSCacheEntry, TTSCacheStore } from './cache';
 import { sweepTTSCaches, touchTTSCacheMeta } from './cacheSweep';
 import { createOpfsPackFs } from './opfsPackFs';
@@ -23,10 +23,12 @@ import { SqliteTTSCacheStore, TTSPackFs } from './sqliteCacheStore';
 const CONFIG_KEY = 'readest-tts-cache';
 const DEFAULT_BUDGET_MB = 200;
 const COMPACT_DEBOUNCE_MS = 30_000;
+const TTS_ROOT = 'tts-cache';
 const DOWNLOADS_MARKER = 'downloads.json';
 
 // The sync round in flight per book, shared by every store of that book.
 const syncRounds = new Map<string, Promise<void>>();
+const storageMigrations = new Map<string, Promise<void>>();
 // A saved pack record stays pending until its cloud publication succeeds.
 const pendingPackPublications = new Set<string>();
 // What a book's rounds share between opens: the destinations, so a folder is
@@ -74,9 +76,15 @@ export const setTTSCacheConfig = (config: TTSCacheConfig): void => {
 // GB before the OS killed it. Small slices keep each message a few MB.
 export const PACK_IO_CHUNK_BYTES = 256 * 1024;
 
-// Pack file IO under AppCache via plugin-fs (native platforms only). The
+// Pack file IO via plugin-fs (native platforms only). The
 // plugin modules load lazily so the web bundle never pulls them in.
-export const createNativePackFs = (dir: string): TTSPackFs => ({
+export const createNativePackFs = (dir: string, absolute = false): TTSPackFs => ({
+  async size(name) {
+    const { stat, BaseDirectory } = await import('@tauri-apps/plugin-fs');
+    return (
+      await stat(`${dir}/${name}`, { baseDir: absolute ? undefined : BaseDirectory.AppCache })
+    ).size;
+  },
   async write(name, data) {
     const { writeFile, BaseDirectory } = await import('@tauri-apps/plugin-fs');
     // writeFile, not a FileHandle: FileHandle.write sends its bytes as JSON
@@ -84,7 +92,7 @@ export const createNativePackFs = (dir: string): TTSPackFs => ({
     // The first slice replaces the file, the rest append. They never create
     // it: if pack GC removed it meanwhile, fail rather than write a short pack.
     const path = `${dir}/${name}`;
-    const baseDir = BaseDirectory.AppCache;
+    const baseDir = absolute ? undefined : BaseDirectory.AppCache;
     await writeFile(path, data.subarray(0, PACK_IO_CHUNK_BYTES), { baseDir });
     for (let start = PACK_IO_CHUNK_BYTES; start < data.length; start += PACK_IO_CHUNK_BYTES) {
       await writeFile(path, data.subarray(start, start + PACK_IO_CHUNK_BYTES), {
@@ -97,13 +105,16 @@ export const createNativePackFs = (dir: string): TTSPackFs => ({
   async rename(from, to) {
     const { rename, BaseDirectory } = await import('@tauri-apps/plugin-fs');
     await rename(`${dir}/${from}`, `${dir}/${to}`, {
-      oldPathBaseDir: BaseDirectory.AppCache,
-      newPathBaseDir: BaseDirectory.AppCache,
+      oldPathBaseDir: absolute ? undefined : BaseDirectory.AppCache,
+      newPathBaseDir: absolute ? undefined : BaseDirectory.AppCache,
     });
   },
   async readRange(name, offset, length) {
     const { open, BaseDirectory, SeekMode } = await import('@tauri-apps/plugin-fs');
-    const file = await open(`${dir}/${name}`, { read: true, baseDir: BaseDirectory.AppCache });
+    const file = await open(`${dir}/${name}`, {
+      read: true,
+      baseDir: absolute ? undefined : BaseDirectory.AppCache,
+    });
     try {
       await file.seek(offset, SeekMode.Start);
       const buffer = new Uint8Array(length);
@@ -124,7 +135,9 @@ export const createNativePackFs = (dir: string): TTSPackFs => ({
   async readSidecar(name) {
     try {
       const { readTextFile, BaseDirectory } = await import('@tauri-apps/plugin-fs');
-      const text = await readTextFile(`${dir}/${name}`, { baseDir: BaseDirectory.AppCache });
+      const text = await readTextFile(`${dir}/${name}`, {
+        baseDir: absolute ? undefined : BaseDirectory.AppCache,
+      });
       const parsed = JSON.parse(text);
       return parsed && Array.isArray(parsed.entries) ? parsed : null;
     } catch {
@@ -133,14 +146,62 @@ export const createNativePackFs = (dir: string): TTSPackFs => ({
   },
   async remove(name) {
     const { remove, BaseDirectory } = await import('@tauri-apps/plugin-fs');
-    await remove(`${dir}/${name}`, { baseDir: BaseDirectory.AppCache });
+    await remove(`${dir}/${name}`, { baseDir: absolute ? undefined : BaseDirectory.AppCache });
   },
   async list() {
     const { readDir, BaseDirectory } = await import('@tauri-apps/plugin-fs');
-    const entries = await readDir(dir, { baseDir: BaseDirectory.AppCache });
+    const entries = await readDir(dir, { baseDir: absolute ? undefined : BaseDirectory.AppCache });
     return entries.filter((entry) => entry.isFile).map((entry) => entry.name);
   },
 });
+
+const ttsStorageBase = (): BaseDir => (isTauriAppPlatform() ? 'Data' : 'Cache');
+
+// Move a closed legacy database together with its WAL and audio packs.
+// Staging in the data directory makes cross-volume copies publish atomically.
+const migrateNativeTTSStorage = (appService: AppService, dir: string) => {
+  const pending = storageMigrations.get(dir);
+  if (pending) return pending;
+  const migration = (async () => {
+    if ((await appService.exists(dir, 'Data')) || !(await appService.exists(dir, 'Cache'))) return;
+    await appService.createDir(TTS_ROOT, 'Data', true);
+    const { rename } = await import('@tauri-apps/plugin-fs');
+    const source = await appService.resolveFilePath(dir, 'Cache');
+    const destination = await appService.resolveFilePath(dir, 'Data');
+    try {
+      await rename(source, destination);
+      return;
+    } catch {
+      if (await appService.exists(dir, 'Data')) return;
+    }
+
+    const staging = `${dir}.migrating-${crypto.randomUUID()}`;
+    try {
+      await appService.createDir(staging, 'Data', true);
+      for (const file of await appService.readDirectory(dir, 'Cache')) {
+        const name = file.path.replaceAll('\\', '/');
+        await appService.copyFile(`${dir}/${name}`, 'Cache', `${staging}/${name}`, 'Data');
+      }
+      try {
+        await rename(await appService.resolveFilePath(staging, 'Data'), destination);
+      } catch (err) {
+        if (await appService.exists(dir, 'Data')) return;
+        throw err;
+      }
+      await appService.deleteDir(dir, 'Cache', true).catch(() => {});
+    } finally {
+      await appService.deleteDir(staging, 'Data', true).catch(() => {});
+    }
+  })().finally(() => storageMigrations.delete(dir));
+  storageMigrations.set(dir, migration);
+  return migration;
+};
+
+const preparePackStorage = async (appService: AppService, dir: string, base: BaseDir) => {
+  if (base !== 'Data') return createOpfsPackFs(`${dir}/packs`);
+  await appService.createDir(`${dir}/packs`, base, true);
+  return createNativePackFs(await appService.resolveFilePath(`${dir}/packs`, base), true);
+};
 
 // The per-book store every synthetic engine of one reader shares: each opens
 // the same `cache.db`, and OPFS sync access handles are exclusive, so two
@@ -185,18 +246,13 @@ export class BookTTSCacheStore implements TTSCacheStore {
     }
     this.#opening = (async () => {
       try {
-        const dir = `tts-cache/${bookHash}`;
-        await this.#appService.createDir(dir, 'Cache', true);
-        let packFs: TTSPackFs | undefined;
-        if (isTauriAppPlatform()) {
-          const packsDir = `${dir}/packs`;
-          await this.#appService.createDir(packsDir, 'Cache', true);
-          packFs = createNativePackFs(packsDir);
-        } else {
-          packFs = await createOpfsPackFs(`${dir}/packs`);
-        }
+        const dir = `${TTS_ROOT}/${bookHash}`;
+        const base = ttsStorageBase();
+        if (base === 'Data') await migrateNativeTTSStorage(this.#appService, dir);
+        await this.#appService.createDir(dir, base, true);
+        const packFs = await preparePackStorage(this.#appService, dir, base);
         // 'tts-cache' has no registered migrations; the store owns its DDL.
-        const db = await this.#appService.openDatabase('tts-cache', `${dir}/cache.db`, 'Cache');
+        const db = await this.#appService.openDatabase('tts-cache', `${dir}/cache.db`, base);
         const store = new SqliteTTSCacheStore(db, { budgetBytes: this.#budgetBytes, packFs });
         // Before the pull below, so its imports reach the listeners.
         store.onImported((keys) => {
@@ -212,8 +268,8 @@ export class BookTTSCacheStore implements TTSCacheStore {
         void store.gcPackFiles().catch(() => {});
         // Stamp this book as in use, then enforce the cross-book budget by
         // deleting whole least-recently-used book caches (this book exempt).
-        void touchTTSCacheMeta(this.#appService, bookHash).then(() =>
-          sweepTTSCaches(this.#appService, bookHash, this.#budgetBytes),
+        void touchTTSCacheMeta(this.#appService, bookHash, base).then(() =>
+          sweepTTSCaches(this.#appService, bookHash, this.#budgetBytes, Date.now, base),
         );
         // Adopt packs other devices produced (existence-checked, validated
         // on import), then upload local packs the remote lacks, such as ones
@@ -278,12 +334,15 @@ export class BookTTSCacheStore implements TTSCacheStore {
     if (!opened) return;
     const bookHash = this.#getBookHash();
     if (!bookHash) return;
+    if (ttsStorageBase() === 'Cache' && typeof navigator !== 'undefined') {
+      void navigator.storage?.persist?.().catch(() => false);
+    }
     // Write the eviction guard first. A crash may leave a harmless stale
     // marker, but must never leave pinned SQLite rows exposed to another
     // book's concurrent cross-cache sweep.
     await this.#appService.writeFile(
       `tts-cache/${bookHash}/${DOWNLOADS_MARKER}`,
-      'Cache',
+      ttsStorageBase(),
       JSON.stringify({ pinned: true }),
     );
     try {
@@ -356,9 +415,9 @@ export class BookTTSCacheStore implements TTSCacheStore {
     const path = `tts-cache/${bookHash}/${DOWNLOADS_MARKER}`;
     try {
       if (await store.hasDownloads()) {
-        await this.#appService.writeFile(path, 'Cache', JSON.stringify({ pinned: true }));
+        await this.#appService.writeFile(path, ttsStorageBase(), JSON.stringify({ pinned: true }));
       } else {
-        await this.#appService.deleteFile(path, 'Cache');
+        await this.#appService.deleteFile(path, ttsStorageBase());
       }
     } catch {
       // Marker repair is best-effort. SQLite remains authoritative and the
@@ -548,10 +607,38 @@ export class BookTTSCacheStore implements TTSCacheStore {
     } finally {
       await opened.db.close();
       const bookHash = this.#getBookHash();
-      if (bookHash) await touchTTSCacheMeta(this.#appService, bookHash);
+      if (bookHash) await touchTTSCacheMeta(this.#appService, bookHash, ttsStorageBase());
     }
   }
 }
+
+export const listBookTTSDownloads = async (appService: AppService) => {
+  const base = ttsStorageBase();
+  const bases: BaseDir[] = base === 'Data' ? ['Cache', base] : [base];
+  const scans = await Promise.all(
+    bases.map(async (location) =>
+      (await appService.exists(TTS_ROOT, location))
+        ? await appService.readDirectory(TTS_ROOT, location)
+        : [],
+    ),
+  );
+
+  const downloads = new Map<string, number>();
+  for (const files of scans) {
+    const saved = new Set<string>();
+    const bytes = new Map<string, number>();
+    for (const file of files) {
+      const [bookHash, item, ...parts] = file.path.replaceAll('\\', '/').split('/');
+      if (!bookHash || bookHash.includes('.migrating-')) continue;
+      if (item === DOWNLOADS_MARKER && parts.length === 0) saved.add(bookHash);
+      if (item === 'packs') bytes.set(bookHash, (bytes.get(bookHash) ?? 0) + file.size);
+    }
+    for (const bookHash of saved) {
+      downloads.set(bookHash, bytes.get(bookHash) ?? 0);
+    }
+  }
+  return downloads;
+};
 
 // Delete pinned offline audio when a book leaves the local library, including
 // deletion paths that run without a live reader/controller (sync and purge).
@@ -561,20 +648,17 @@ export const clearBookTTSDownloads = async (
   appService: AppService,
   bookHash: string,
 ): Promise<void> => {
-  const dir = `tts-cache/${bookHash}`;
+  const dir = `${TTS_ROOT}/${bookHash}`;
   const dbPath = `${dir}/cache.db`;
-  if (!(await appService.databaseExists(dbPath, 'Cache'))) {
-    await appService.deleteFile(`${dir}/${DOWNLOADS_MARKER}`, 'Cache').catch(() => {});
+  const base = ttsStorageBase();
+  if (base === 'Data') await migrateNativeTTSStorage(appService, dir);
+  if (!(await appService.databaseExists(dbPath, base))) {
+    await appService.deleteFile(`${dir}/${DOWNLOADS_MARKER}`, base).catch(() => {});
     return;
   }
 
-  let packFs: TTSPackFs | undefined;
-  if (isTauriAppPlatform()) {
-    packFs = createNativePackFs(`${dir}/packs`);
-  } else {
-    packFs = await createOpfsPackFs(`${dir}/packs`);
-  }
-  const db = await appService.openDatabase('tts-cache', dbPath, 'Cache');
+  const packFs = await preparePackStorage(appService, dir, base);
+  const db = await appService.openDatabase('tts-cache', dbPath, base);
   const budgetBytes = Math.max(1, getTTSCacheConfig().budgetMB * 1024 * 1024);
   const store = new SqliteTTSCacheStore(db, { budgetBytes, packFs });
   try {
@@ -583,5 +667,5 @@ export const clearBookTTSDownloads = async (
   } finally {
     await db.close();
   }
-  await appService.deleteFile(`${dir}/${DOWNLOADS_MARKER}`, 'Cache').catch(() => {});
+  await appService.deleteFile(`${dir}/${DOWNLOADS_MARKER}`, base).catch(() => {});
 };

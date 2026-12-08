@@ -43,6 +43,7 @@ export const useTTSDownloads = (
   // The session's clients are initialized, so its engine and voice are
   // chosen: a download started earlier would use the default engine.
   clientsReady: boolean,
+  voiceId?: string,
 ): UseTTSDownloadsResult => {
   const _ = useTranslation();
   const getBookData = useBookDataStore((s) => s.getBookData);
@@ -117,7 +118,7 @@ export const useTTSDownloads = (
   // Refresh on open so badges reflect what playback has already cached.
   useEffect(() => {
     if (isOpen) void refresh();
-  }, [isOpen, refresh]);
+  }, [isOpen, refresh, voiceId]);
 
   // Refresh when the queue set changes (a chapter completed or failed);
   // progress-only updates must not re-read the database.

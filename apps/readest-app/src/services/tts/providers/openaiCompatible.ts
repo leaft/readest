@@ -306,16 +306,36 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     }));
   }
 
-  cacheScope(req: SpeechSynthesisRequest): string {
-    const service = this.#resolve(req.voice)?.service;
-    // Only a non-MP3 format joins the key, so existing MP3 caches stay valid.
+  #cacheScope(service?: CustomTTSService, baseUrl = service?.baseUrl): string {
+    // Existing MP3 downloads used the same scope for MP3 and default.
     const format = service && !usesOpenAIRealtime(service) ? service.responseFormat : undefined;
     return JSON.stringify([
-      service?.baseUrl,
+      baseUrl,
       service?.model,
       service?.instructions,
       ...(format && format !== 'mp3' ? [format] : []),
     ]);
+  }
+
+  cacheScope(req: SpeechSynthesisRequest): string {
+    const service = this.#resolve(req.voice)?.service;
+    const endpoint = service && miniMaxSpeechEndpoint(service);
+    // Keep the preset /v1 identity for existing downloads and normalize
+    // alternate paths that send the same request to the same endpoint.
+    return this.#cacheScope(
+      service,
+      endpoint ? `${endpoint.origin}/v1${endpoint.search}` : undefined,
+    );
+  }
+
+  legacyCacheScopes(req: SpeechSynthesisRequest): string[] {
+    const service = this.#resolve(req.voice)?.service;
+    const endpoint = service && miniMaxSpeechEndpoint(service);
+    if (!endpoint || !service) return [];
+    const urls = ['', '/', '/v1/', '/v1/t2a_v2', '/v1/t2a_v2/'].map(
+      (path) => `${endpoint.origin}${path}${endpoint.search}`,
+    );
+    return [...new Set([service.baseUrl, ...urls])].map((url) => this.#cacheScope(service, url));
   }
 
   async synthesize(

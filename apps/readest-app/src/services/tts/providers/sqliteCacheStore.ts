@@ -41,6 +41,7 @@ export interface TTSPackFs {
   readSidecar(name: string): Promise<TTSPackSidecar | null>;
   remove(name: string): Promise<void>;
   list(): Promise<string[]>;
+  size?(name: string): Promise<number>;
 }
 
 // Portable description of a pack file: everything a fresh device needs to
@@ -171,6 +172,13 @@ const IMPORTED_FINGERPRINT_PREFIX = 'imported-';
 // section's current manifest or was imported. Shared by status reporting and
 // eviction protection so the convention cannot drift between queries.
 const CURRENT_PACK_PREDICATE = `(p.fingerprint = m.fingerprint OR p.fingerprint LIKE '${IMPORTED_FINGERPRINT_PREFIX}%')`;
+
+// Preserve ordinal order when computing the pack's content identity.
+const ORDERED_MARK_KEYS = `(
+  SELECT json_group_array(ordered.key) FROM (
+    SELECT key FROM manifest_marks WHERE section = m.section ORDER BY ordinal
+  ) ordered
+)`;
 
 export class SqliteTTSCacheStore implements TTSCacheStore {
   #db: DatabaseService;
@@ -305,14 +313,14 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     const cached = new Set<string>();
     // Packed rows count only while their pack file is there (one listing);
     // a missing file is a miss, as get() would find.
-    let packFiles: Set<string> | null = null;
+    const packFiles = this.#packValidator();
     for (let start = 0; start < keys.length; start += BATCH_ROWS * 3) {
       const batch = keys.slice(start, start + BATCH_ROWS * 3);
       // A row a deleted pack left without audio (and without a pack) is a miss.
       const rows = await this.#db.select<
-        DatabaseRow & { key: string; loose: number; path: string | null }
+        DatabaseRow & { key: string; loose: number; path: string | null; size: number }
       >(
-        `SELECT e.key, e.audio IS NOT NULL AS loose, p.path
+        `SELECT e.key, e.audio IS NOT NULL AS loose, p.path, p.size
            FROM entries e LEFT JOIN packs p ON p.id = e.pack_id
           WHERE e.key IN (${batch.map(() => '?').join(', ')})
             AND (e.audio IS NOT NULL OR e.pack_id IS NOT NULL)`,
@@ -320,14 +328,31 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       );
       for (const row of rows) {
         if (!row.loose) {
-          if (!row.path || !this.#packFs) continue;
-          packFiles ??= new Set(await this.#packFs.list().catch(() => []));
-          if (!packFiles.has(row.path)) continue;
+          if (!row.path || !(await packFiles(row.path, row.size))) continue;
         }
         cached.add(row.key);
       }
     }
     return cached;
+  }
+
+  #packValidator() {
+    const fs = this.#packFs;
+    const sizes = new Map<string, number>();
+    let names: Set<string> | undefined;
+    return async (path: string, expected: number) => {
+      if (!fs) return false;
+      if (fs.size) {
+        let actual = sizes.get(path);
+        if (actual === undefined) {
+          actual = await fs.size(path).catch(() => -1);
+          sizes.set(path, actual);
+        }
+        return actual === expected;
+      }
+      names ??= new Set(await fs.list().catch(() => []));
+      return names.has(path);
+    };
   }
 
   async put(
@@ -619,41 +644,49 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     if (!this.#packFs) return 0;
     await this.#ensureSchema();
     const completable = await this.#db.select<
-      DatabaseRow & { section: number; fingerprint: string }
+      DatabaseRow & { section: number; fingerprint: string; keys: string }
     >(
-      `SELECT m.section, m.fingerprint FROM manifests m
+      `SELECT m.section, m.fingerprint, ${ORDERED_MARK_KEYS} AS keys FROM manifests m
         WHERE NOT EXISTS (
-          SELECT 1 FROM packs p
-           WHERE p.section = m.section AND p.fingerprint = m.fingerprint)
-          AND NOT EXISTS (
-          SELECT 1 FROM manifest_marks mm WHERE mm.section = m.section AND mm.key IS NULL)
-          AND NOT EXISTS (
           SELECT 1 FROM manifest_marks mm
             LEFT JOIN entries e ON e.key = mm.key
            WHERE mm.section = m.section
              AND (e.key IS NULL OR (e.audio IS NULL AND e.pack_id IS NULL)))`,
     );
+    const packs = await this.#db.select<
+      DatabaseRow & {
+        id: number;
+        section: number;
+        keys_fingerprint: string | null;
+        fingerprint: string;
+        path: string;
+        size: number;
+      }
+    >('SELECT id, section, keys_fingerprint, fingerprint, path, size FROM packs');
+    const bySection = Map.groupBy(packs, (pack) => pack.section);
+    const available = this.#packValidator();
     let created = 0;
     for (const manifest of completable) {
-      if (await this.#packSection(manifest.section, manifest.fingerprint)) created++;
+      const keyFingerprint = md5(manifest.keys);
+      const matches = (bySection.get(manifest.section) ?? []).filter(
+        (pack) =>
+          pack.keys_fingerprint === keyFingerprint ||
+          (pack.keys_fingerprint === null && pack.fingerprint === manifest.fingerprint),
+      );
+      let ready = false;
+      for (const pack of matches) {
+        if (await available(pack.path, pack.size)) {
+          ready = true;
+          break;
+        }
+        await this.#transferSharedEntriesOnPackDeletion([pack.id]);
+      }
+      if (!ready && (await this.#packSection(manifest.section, manifest.fingerprint))) created++;
     }
     return created;
   }
 
   async #packSection(section: number, fingerprint: string): Promise<boolean> {
-    // A synced pack of these very sentences is already here (stored under an
-    // imported fingerprint, so the query above cannot see it): reading the
-    // audio back only to find the pack name taken would repeat every run.
-    const markKeys = await this.#db.select<DatabaseRow & { key: string }>(
-      'SELECT key FROM manifest_marks WHERE section = ? ORDER BY ordinal ASC',
-      [section],
-    );
-    const covered = await this.#db.select<DatabaseRow & { id: number }>(
-      'SELECT id FROM packs WHERE keys_fingerprint = ?',
-      [md5(JSON.stringify(markKeys.map((row) => row.key)))],
-    );
-    if (covered.length) return false;
-
     // List the section without its audio, then read each sentence's audio on
     // its own. Selecting every BLOB of a section in one query made the native
     // side hold the whole section at once, and the database bridge returns a
@@ -927,11 +960,27 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       const entry = out.get(row.section);
       if (entry) entry.recorded = row.recorded;
     }
-    const packed = await this.#db.select<DatabaseRow & { section: number }>(
-      `SELECT DISTINCT p.section FROM packs p
-        JOIN manifests m ON m.section = p.section AND ${CURRENT_PACK_PREDICATE}`,
+    const packed = await this.#db.select<
+      DatabaseRow & {
+        section: number;
+        path: string;
+        size: number;
+        keys_fingerprint: string | null;
+        keys: string;
+      }
+    >(
+      `SELECT p.section, p.path, p.size, p.keys_fingerprint, ${ORDERED_MARK_KEYS} AS keys
+         FROM packs p JOIN manifests m ON m.section = p.section AND ${CURRENT_PACK_PREDICATE}`,
     );
+    const packAvailable = this.#packValidator();
     for (const row of packed) {
+      // A synced pack can be present before marks are mapped locally. Once
+      // all marks have keys, require the pack for those exact keys.
+      const keys = JSON.parse(row.keys) as (string | null)[];
+      if (row.keys_fingerprint && !keys.includes(null) && row.keys_fingerprint !== md5(row.keys)) {
+        continue;
+      }
+      if (!(await packAvailable(row.path, row.size))) continue;
       const entry = out.get(row.section) ?? {
         total: 0,
         recorded: 0,

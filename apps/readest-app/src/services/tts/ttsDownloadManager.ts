@@ -2,8 +2,8 @@
 // Mirrors transferManager's shape: a singleton that owns queue processing,
 // per-item cancellation and localStorage persistence; the store is pure state.
 //
-// One slot only — synthesis is inherently serial (the Edge client is shared
-// with live playback), so items run one after another in priority order.
+// One chapter at a time in priority order. The downloader synthesizes
+// multiple sentences concurrently inside that chapter.
 //
 // Processing is bound to the live TTS session: items are only started for a
 // book whose controller is attached (the reader holds one per open book).
@@ -19,10 +19,8 @@ import type { SectionDownloadProgress } from './TTSDownloader';
 
 const QUEUE_KEY = 'readest_tts_download_queue';
 const QUEUE_SCHEMA_VERSION = 1;
-// A failed run (offline, server hiccup) runs again on its own, after 10, 20
-// and 30 s; each run only synthesizes what is still missing.
-const MAX_RETRIES = 3;
-const RETRY_DELAY_MS = 10_000;
+// Each retry resumes from cached sentences.
+const RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 16_000, 30_000];
 
 interface PersistedQueueData {
   schemaVersion?: number;
@@ -64,6 +62,7 @@ export class TTSDownloadManager {
 
   detachController(bookHash: string): void {
     this.#controllers.delete(bookHash);
+    this.restartBook(bookHash);
   }
 
   queueChapter(bookHash: string, chapter: DownloadChapter, priority: number = 10): void {
@@ -78,8 +77,8 @@ export class TTSDownloadManager {
     const existing = store.itemForChapter(bookHash, chapter.key);
     if (existing?.status === 'pending' || existing?.status === 'in_progress') return false;
     if (existing?.status === 'failed') {
-      // Retry: back to pending, progress starts over.
-      store.removeItem(existing.id);
+      store.requeue(existing.id);
+      return true;
     }
     store.enqueue(chapter, bookHash, priority);
     return true;
@@ -129,6 +128,7 @@ export class TTSDownloadManager {
     this.#clearRetryWait(id);
     useTTSDownloadStore.getState().removeItem(id);
     this.persist();
+    void this.processQueue();
   }
 
   // Empty a book's queue: aborts its active download and drops every row.
@@ -173,15 +173,17 @@ export class TTSDownloadManager {
 
   #nextPendingItem(parkedBooks: Set<string>): TTSDownloadItem | undefined {
     const store = useTTSDownloadStore.getState();
-    return Object.values(store.items)
-      .filter(
-        (item) =>
-          item.status === 'pending' &&
-          !this.#retryWaits.has(item.id) &&
-          !parkedBooks.has(item.bookHash) &&
-          this.#controllers.has(item.bookHash),
-      )
-      .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt)[0];
+    const ordered = Object.values(store.items).sort(
+      (a, b) => a.priority - b.priority || a.createdAt - b.createdAt,
+    );
+    const seen = new Set(parkedBooks);
+    for (const item of ordered) {
+      if (seen.has(item.bookHash) || !this.#controllers.has(item.bookHash)) continue;
+      // A chapter in backoff (or awaiting Retry/Skip) holds its place.
+      seen.add(item.bookHash);
+      if (item.status === 'pending' && !this.#retryWaits.has(item.id)) return item;
+    }
+    return undefined;
   }
 
   async #execute(item: TTSDownloadItem): Promise<boolean> {
@@ -199,7 +201,11 @@ export class TTSDownloadManager {
       // Read section statuses fresh so restored rows and stale closures never
       // re-download a section that packed while the item sat in the queue.
       const generation = this.#voiceGenerations.get(item.bookHash) ?? 0;
-      const statuses = await controller.getSectionCacheStatuses();
+      const range = Array.from(
+        { length: item.endSection - item.startSection },
+        (_, i) => item.startSection + i,
+      );
+      const statuses = await controller.getSectionCacheStatuses(range);
       // The voice changed meanwhile: these statuses (and this downloader)
       // are the old voice's. The item stays pending and runs again.
       if ((this.#voiceGenerations.get(item.bookHash) ?? 0) !== generation) return true;
@@ -207,10 +213,7 @@ export class TTSDownloadManager {
       // object is attempt identity until setInProgress replaces it; never
       // start synthesis for a row that disappeared or was requeued meanwhile.
       if (useTTSDownloadStore.getState().items[item.id] !== current) return true;
-      const sections = Array.from(
-        { length: item.endSection - item.startSection },
-        (_, i) => item.startSection + i,
-      ).filter((section) => {
+      const sections = range.filter((section) => {
         const status = statuses.get(section);
         return !status?.pinned || !status.packed;
       });
@@ -265,15 +268,17 @@ export class TTSDownloadManager {
       // accumulate across sections as progress lands.
       let baseDone = 0;
       let baseTotal = 0;
+      let lastDone = 0;
       let lastTotal = 0;
       let currentSection = -1;
       const onProgress = (progress: SectionDownloadProgress) => {
         if (!isCurrent()) return;
         if (progress.sectionIndex !== currentSection) {
-          baseDone += lastTotal;
+          baseDone += lastDone;
           baseTotal += lastTotal;
           currentSection = progress.sectionIndex;
         }
+        lastDone = progress.done;
         lastTotal = progress.total;
         store.updateProgress(item.id, baseDone + progress.done, baseTotal + progress.total);
       };
@@ -288,7 +293,7 @@ export class TTSDownloadManager {
       // A resolved synthesis attempt is not necessarily a successful download:
       // enumeration can be skipped, and offline/permanent misses resolve false.
       // The packed cache is the source of truth for whether the chapter is done.
-      const finalStatuses = await controller.getSectionCacheStatuses();
+      const finalStatuses = await controller.getSectionCacheStatuses(sections);
       if (!isCurrent()) {
         await this.#cancelActive(active);
         return true;
@@ -341,18 +346,16 @@ export class TTSDownloadManager {
   #fail(id: string, error: string, retryable: boolean): void {
     const store = useTTSDownloadStore.getState();
     const retries = store.items[id]?.retries ?? 0;
-    if (!retryable || retries >= MAX_RETRIES) {
+    const delay = RETRY_DELAYS_MS[retries];
+    if (!retryable || delay === undefined) {
       store.setFailed(id, error);
       return;
     }
     store.setRetrying(id);
-    const wait = setTimeout(
-      () => {
-        this.#retryWaits.delete(id);
-        void this.processQueue();
-      },
-      RETRY_DELAY_MS * (retries + 1),
-    );
+    const wait = setTimeout(() => {
+      this.#retryWaits.delete(id);
+      void this.processQueue();
+    }, delay);
     this.#retryWaits.set(id, wait);
   }
 

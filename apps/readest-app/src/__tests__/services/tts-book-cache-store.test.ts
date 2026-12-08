@@ -3,6 +3,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { BookConfig } from '@/types/book';
 import type { SystemSettings } from '@/types/settings';
 
+const nativeRename = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/plugin-fs', () => ({
+  rename: nativeRename,
+  readDir: vi.fn(async () => []),
+}));
+
 const packState = vi.hoisted(() => {
   const files = new Map<string, Uint8Array>();
   return {
@@ -136,7 +142,10 @@ describe('BookTTSCacheStore', () => {
     } as unknown as AppService;
   });
 
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
 
   test('does nothing until the book hash resolves', async () => {
     const store = new BookTTSCacheStore(appService, () => null, 1024 * 1024);
@@ -154,6 +163,28 @@ describe('BookTTSCacheStore', () => {
     expect(createDir).toHaveBeenCalledWith('tts-cache/hash123', 'Cache', true);
     expect(openDatabase).toHaveBeenCalledTimes(1);
     expect(openDatabase).toHaveBeenCalledWith('tts-cache', 'tts-cache/hash123/cache.db', 'Cache');
+  });
+
+  test('moves the old cache directory before opening the durable native database', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    nativeRename.mockReset().mockResolvedValue(undefined);
+    appService.exists = vi.fn(async (_path, base) => base === 'Cache');
+    appService.resolveFilePath = vi.fn(async (path, base) => `/${base}/${path}`);
+    const store = new BookTTSCacheStore(appService, () => 'hash-native', 1024 * 1024);
+    await store.put('k', entry());
+    expect(nativeRename).toHaveBeenCalledWith(
+      '/Cache/tts-cache/hash-native',
+      '/Data/tts-cache/hash-native',
+    );
+    expect(nativeRename.mock.invocationCallOrder[0]).toBeLessThan(
+      openDatabase.mock.invocationCallOrder[0]!,
+    );
+    expect(openDatabase).toHaveBeenCalledWith(
+      'tts-cache',
+      'tts-cache/hash-native/cache.db',
+      'Data',
+    );
+    expect(await store.get('k')).not.toBeNull();
   });
 
   test('forwards the keys a synced pack brought, from before its pull starts', async () => {

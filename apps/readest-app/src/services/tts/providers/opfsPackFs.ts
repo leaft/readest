@@ -26,6 +26,9 @@ export const createOpfsPackFs = async (dir: string): Promise<TTSPackFs | undefin
     };
 
     return {
+      async size(name) {
+        return (await readBytes(name)).size;
+      },
       async write(name, data) {
         const fileHandle = await packsDir.getFileHandle(name, { create: true });
         const writable = await fileHandle.createWritable();

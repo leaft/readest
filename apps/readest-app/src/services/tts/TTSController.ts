@@ -1240,8 +1240,19 @@ export class TTSController extends EventTarget {
   }
 
   // Per-section download status keyed by section index, for the podcast UI.
-  async getSectionCacheStatuses() {
-    return this.#downloadClient().getSectionCacheStatuses();
+  async getSectionCacheStatuses(sections?: number[]) {
+    const statuses = await this.#downloadClient().getSectionCacheStatuses();
+    const downloader = this.getTTSDownloader();
+    const selected = sections ?? [...statuses.keys()];
+    for (const section of selected) {
+      const status = statuses.get(section);
+      if (!status?.packed || (!status.pinned && !status.active)) continue;
+      const current = await downloader?.inspectSection(section);
+      if (!current || current.recorded !== current.total) {
+        statuses.set(section, { ...status, ...current, packed: false });
+      }
+    }
+    return statuses;
   }
 
   async getCacheBytes() {
@@ -1831,8 +1842,15 @@ export class TTSController extends EventTarget {
     const budgetLeft = () =>
       rawSsmls.length < maxCount && (!byDuration || seconds < PRELOAD_AHEAD_SEC);
     if ((byDuration || capabilities.preloadsAudio) && sectionEnded && budgetLeft()) {
-      if (!this.#nextOpening || this.#nextOpening.after !== this.#ttsDoc) {
-        const chunkAnchor = this.#adjacentChunkAnchor(1);
+      const chunkAnchor = this.#adjacentChunkAnchor(1);
+      const section = this.#ttsSectionIndex;
+      const downloadClient = this.#downloadClient();
+      const localPlayback =
+        !chunkAnchor &&
+        this.ttsClient === downloadClient &&
+        (await downloadClient.getSectionCacheStatuses()).get(section)?.pinned;
+      if (section !== this.#ttsSectionIndex || tts !== this.#getTts()) return;
+      if (!localPlayback && (!this.#nextOpening || this.#nextOpening.after !== this.#ttsDoc)) {
         this.#nextOpening = {
           after: this.#ttsDoc,
           ssmls: chunkAnchor
@@ -1843,12 +1861,14 @@ export class TTSController extends EventTarget {
       }
       // Offered again on every preload: the client takes it only once this
       // section's last audio file is playing (#7193).
-      const narration = await this.#nextOpening.narration;
-      if (narration) await this.#queueNarration(narration);
-      for (const ssml of await this.#nextOpening.ssmls) {
-        if (!budgetLeft()) break;
-        rawSsmls.push(ssml);
-        seconds += estimate(ssml);
+      if (!localPlayback && this.#nextOpening) {
+        const narration = await this.#nextOpening.narration;
+        if (narration) await this.#queueNarration(narration);
+        for (const ssml of await this.#nextOpening.ssmls) {
+          if (!budgetLeft()) break;
+          rawSsmls.push(ssml);
+          seconds += estimate(ssml);
+        }
       }
     }
 

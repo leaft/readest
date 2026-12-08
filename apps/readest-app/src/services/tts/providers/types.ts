@@ -107,6 +107,7 @@ export interface SpeechProvider {
   // (a user-edited model or style prompt): part of the cache key, so editing
   // them never replays audio made under the old settings.
   cacheScope?(req: SpeechSynthesisRequest): string;
+  legacyCacheScopes?(req: SpeechSynthesisRequest): string[];
   // Release provider resources (network handles, cache databases) when the
   // owning client shuts down.
   shutdown?(): Promise<void>;
