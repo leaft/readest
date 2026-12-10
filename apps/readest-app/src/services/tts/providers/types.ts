@@ -42,6 +42,14 @@ export interface SpeechDownloadClip {
   result: SpeechSynthesisResult;
 }
 
+export interface DownloadSynthesisOptions {
+  order: number;
+  onRateLimit?: (until: number) => void;
+  onStored?: (characters: number, durationMs?: number) => void;
+  // A listener joined a queued single-sentence download.
+  playbackPriority?: AbortSignal;
+}
+
 // A failure that is permanent for the given sentence (retrying the same
 // request cannot succeed). The buffered client skips the sentence instead of
 // retrying; anything else thrown from synthesize() is treated as transient.
@@ -64,12 +72,14 @@ export class SpeechSynthesisFatalError extends Error {
 
 // The fatal error's message when the daily synthesis quota is used up.
 export const DAILY_QUOTA_EXCEEDED = 'DAILY_QUOTA_EXCEEDED';
+export const MINIMAX_SUBTITLE_ALIGNMENT_FAILED = 'MINIMAX_SUBTITLE_ALIGNMENT_FAILED';
 
 // Who a prefetch serves: live listening or a chapter download. Windowed
 // providers admit and size the two differently.
 export type TTSLane = 'listen' | 'download';
 
 export interface PrefetchOptions {
+  download?: DownloadSynthesisOptions;
   // Listen lane only: preloads of upcoming paragraphs. They fill windows after
   // the requests the current paragraph is waiting on.
   background?: boolean;
@@ -137,6 +147,7 @@ export interface SpeechProvider {
   synthesizeDownloadBatches?(
     sentences: SpeechDownloadSentence[],
     signal: AbortSignal,
+    download?: DownloadSynthesisOptions,
   ): AsyncIterable<SpeechDownloadClip>;
   // The cache already has this sentence (e.g. a synced pack arrived): a
   // prefetching provider settles it and stops synthesizing it.

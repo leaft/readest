@@ -11,6 +11,7 @@ import { md5 } from 'js-md5';
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
 import type { TTSVoice } from '../types';
 import type {
+  DownloadSynthesisOptions,
   PrefetchOptions,
   SpeechProvider,
   SpeechDownloadSentence,
@@ -48,7 +49,7 @@ export interface TTSCacheStore {
   beginDownloadSections?(sections: number[]): Promise<void>;
   completeDownloadSections?(sections: number[]): Promise<void>;
   cancelDownloadSections?(sections: number[]): Promise<void>;
-  clearDownloads?(): Promise<void>;
+  clearDownloads?(sections?: number[]): Promise<void>;
   hasDownloads?(): Promise<boolean>;
   // Force completed sections to compact into packs now (and push if sync is
   // on), rather than waiting for the debounced timer. Used by downloads.
@@ -96,6 +97,8 @@ export class CachingProvider implements SpeechProvider {
   readonly #store: TTSCacheStore;
   // Dedups whole get-or-synthesize flows: the playback scheduler and the
   // preloader routinely race the same sentence.
+  readonly #playbackPriorities = new Map<string, AbortController>();
+  readonly #downloadWrites = new Map<string, Promise<boolean>>();
   readonly #inflight = new Map<string, Promise<SpeechSynthesisResult>>();
   readonly #recent = new Map<string, SpeechSynthesisResult>();
   // The request behind each in-flight key, for #onImported.
@@ -248,8 +251,17 @@ export class CachingProvider implements SpeechProvider {
     const key = this.#key(req);
     const pending = this.#inflight.get(key);
     if (pending) {
+      if (!options?.download && !options?.background) this.#playbackPriorities.get(key)?.abort();
       // Joiners get their own buffer: decodeAudioData detaches its input.
       return pending.then((result) => ({ ...result, audio: result.audio.slice(0) }));
+    }
+    if (options?.download) {
+      const promotion = new AbortController();
+      this.#playbackPriorities.set(key, promotion);
+      options = {
+        ...options,
+        download: { ...options.download, playbackPriority: promotion.signal },
+      };
     }
     const promise = this.#getOrSynthesize(key, req, signal, options);
     this.#inflight.set(key, promise);
@@ -260,6 +272,7 @@ export class CachingProvider implements SpeechProvider {
       // Always cleared — a failed slot must not poison the retry path.
       this.#inflight.delete(key);
       this.#inflightReqs.delete(key);
+      this.#playbackPriorities.delete(key);
     }
   }
 
@@ -281,17 +294,46 @@ export class CachingProvider implements SpeechProvider {
       console.warn('TTS cache read failed; synthesizing instead', err);
     }
     const result = await this.#inner.synthesize(req, signal, options);
+    if (options?.download) signal.throwIfAborted();
     this.#remember(key, result);
     try {
-      await this.#store.put(
-        key,
-        { audio: result.audio, boundaries: result.boundaries },
-        { provider: this.#inner.id, voice: req.voice },
-      );
+      if (options?.download) {
+        const { fresh } = await this.#storeDownload(key, req, result, signal);
+        if (fresh && !signal.aborted) {
+          options.download.onStored?.(Array.from(req.text).length, result.durationMs);
+        }
+      } else {
+        await this.#store.put(key, result, { provider: this.#inner.id, voice: req.voice });
+      }
     } catch (err) {
       console.warn('TTS cache write failed; continuing uncached', err);
     }
     return result;
+  }
+
+  async #storeDownload(
+    key: string,
+    req: SpeechSynthesisRequest,
+    result: SpeechSynthesisResult,
+    signal: AbortSignal,
+  ): Promise<{ available: boolean; fresh: boolean }> {
+    const pending = this.#downloadWrites.get(key);
+    if (pending) return { available: await pending, fresh: false };
+    let fresh = false;
+    const write = (async () => {
+      if (this.#store.cachedKeys && (await this.#store.cachedKeys([key])).has(key)) return true;
+      if (signal.aborted) return false;
+      await this.#store.put(key, result, { provider: this.#inner.id, voice: req.voice });
+      fresh = !this.#store.cachedKeys || (await this.#store.cachedKeys([key])).has(key);
+      return fresh;
+    })();
+    this.#downloadWrites.set(key, write);
+    try {
+      const available = await write;
+      return { available, fresh };
+    } finally {
+      this.#downloadWrites.delete(key);
+    }
   }
 
   async #readStored(req: SpeechSynthesisRequest): Promise<TTSCacheEntry | null> {
@@ -337,6 +379,7 @@ export class CachingProvider implements SpeechProvider {
     sentences: SpeechDownloadSentence[],
     signal: AbortSignal,
     onCached: (ordinal: number) => void,
+    download?: DownloadSynthesisOptions,
   ): Promise<void> {
     if (!this.canBatchDownloads) return;
     const requests = new Map(
@@ -345,21 +388,22 @@ export class CachingProvider implements SpeechProvider {
     for await (const { ordinal, result } of this.#inner.synthesizeDownloadBatches!(
       sentences,
       signal,
+      download,
     )) {
       if (signal.aborted) return;
       const item = requests.get(ordinal);
       if (!item || item.key !== this.#key(item.req)) continue;
       try {
-        await this.#store.put(item.key, result, {
-          provider: this.#inner.id,
-          voice: item.req.voice,
-        });
+        const { available, fresh } = await this.#storeDownload(item.key, item.req, result, signal);
         if (signal.aborted) return;
-        if (this.#store.cachedKeys && !(await this.#store.cachedKeys([item.key])).has(item.key))
-          continue;
+        if (!available) continue;
         await this.#store.recordMarkKey?.(section, ordinal, item.key);
-        this.#remember(item.key, result);
+        if (signal.aborted) return;
         onCached(ordinal);
+        if (fresh) {
+          this.#remember(item.key, result);
+          download?.onStored?.(Array.from(item.req.text).length, result.durationMs);
+        }
       } catch (err) {
         console.warn('TTS batch cache write failed; retrying this sentence individually', err);
       }
@@ -425,8 +469,8 @@ export class CachingProvider implements SpeechProvider {
     await this.#store.cancelDownloadSections?.(sections);
   }
 
-  async clearDownloads(): Promise<void> {
-    await this.#store.clearDownloads?.();
+  async clearDownloads(sections?: number[]): Promise<void> {
+    await this.#store.clearDownloads?.(sections);
     // Audio kept in memory would be served without reaching the store again,
     // so a re-downloaded section could never pack.
     this.#recent.clear();

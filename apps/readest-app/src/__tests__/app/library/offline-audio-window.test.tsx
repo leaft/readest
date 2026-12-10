@@ -35,7 +35,10 @@ vi.mock('@/services/tts/offlineAudioChapters', () => ({
   loadOfflineAudioChapters: mocks.sections,
 }));
 vi.mock('@/services/tts/ttsDownloadManager', () => ({
-  ttsDownloadManager: { removeBook: mocks.cancel },
+  ttsDownloadManager: {
+    removeBook: mocks.cancel,
+    clearAttachedSections: vi.fn().mockResolvedValue(false),
+  },
 }));
 vi.mock('@/services/tts/TTSSessionManager', () => ({
   ttsSessionManager: { stopBook: mocks.stop },

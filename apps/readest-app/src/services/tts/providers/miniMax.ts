@@ -1,5 +1,6 @@
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import type { CustomTTSService } from '@/types/customTTS';
+import { pauseSpeechRequests } from './speechRateLimit';
 import { SpeechSynthesisFatalError, SpeechSynthesisPermanentError } from './types';
 
 export const MINIMAX_TTS_BASE_URLS = ['https://api.minimax.cn/v1', 'https://api.minimax.io/v1'];
@@ -40,6 +41,7 @@ export const miniMaxSpeechBody = (service: CustomTTSService, text: string, voice
 
 interface MiniMaxSpeechResponse {
   data?: { audio?: unknown; status?: number; subtitle_file?: unknown };
+  extra_info?: { audio_length?: number };
   base_resp?: { status_code?: number; status_msg?: string };
 }
 
@@ -50,13 +52,15 @@ const permanentCodes = new Set([1026, 1027, 1042, 2013, 2014]);
 
 export const decodeMiniMaxSpeech = async (
   response: Response,
-  apiKey?: string,
-): Promise<{ audio: ArrayBuffer; subtitleUrl?: string }> => {
+  service: CustomTTSService,
+): Promise<{ audio: ArrayBuffer; subtitleUrl?: string; durationMs?: number }> => {
   const body = (await response.json()) as MiniMaxSpeechResponse | null;
   const code = body?.base_resp?.status_code;
   if (code !== undefined && code !== 0) {
     const details = body?.base_resp?.status_msg || 'Request failed';
-    const message = `MiniMax ${code}: ${(apiKey ? details.replaceAll(apiKey, '[redacted]') : details).slice(0, 300)}`;
+    const message = `MiniMax ${code}: ${(service.apiKey ? details.replaceAll(service.apiKey, '[redacted]') : details).slice(0, 300)}`;
+    if (code === 1002 || code === 1039)
+      pauseSpeechRequests(service, response.headers.get('Retry-After'));
     if (fatalCodes.has(code)) throw new SpeechSynthesisFatalError(message);
     if (permanentCodes.has(code)) throw new SpeechSynthesisPermanentError(message);
     throw new Error(message);
@@ -77,7 +81,14 @@ export const decodeMiniMaxSpeech = async (
     audio[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
   const subtitleUrl = body?.data?.subtitle_file;
-  return { audio: audio.buffer, ...(typeof subtitleUrl === 'string' && { subtitleUrl }) };
+  const durationMs = body?.extra_info?.audio_length;
+  return {
+    audio: audio.buffer,
+    ...(typeof subtitleUrl === 'string' && { subtitleUrl }),
+    ...(typeof durationMs === 'number' &&
+      Number.isFinite(durationMs) &&
+      durationMs > 0 && { durationMs }),
+  };
 };
 
 interface Subtitle {
@@ -150,7 +161,7 @@ export const getMiniMaxSpeechCuts = async (
   try {
     // The signed URL may be on a separate CDN. Never forward the API key.
     const response = await getAIFetch()(url.href, { signal: controller.signal });
-    if (!response.ok) return null;
+    if (!response.ok) throw new Error(`MiniMax subtitles: HTTP ${response.status}`);
     const rows: unknown = await response.json();
     return Array.isArray(rows) ? matchSentences(rows, sentences) : null;
   } finally {

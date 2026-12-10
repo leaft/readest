@@ -12,6 +12,7 @@ export interface CustomTTSService {
   model: string;
   requestsPerMinute?: number;
   maxSynthesisCharacters?: number;
+  offlineDownloadConcurrency?: number;
   /** Style instructions for models that take them (e.g. gpt-4o-mini-tts). */
   instructions?: string;
   /** HTTP speech format to request; unset means MP3. 'none' sends no format, for
@@ -30,3 +31,11 @@ export interface CustomTTSService {
 
 export const readSynthesisLimit = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+
+export const DEFAULT_OFFLINE_DOWNLOAD_CONCURRENCY = 3;
+export const MAX_OFFLINE_DOWNLOAD_CONCURRENCY = 50;
+
+export const readOfflineDownloadConcurrency = (value: unknown): number | undefined => {
+  const limit = readSynthesisLimit(value);
+  return limit !== undefined && limit <= MAX_OFFLINE_DOWNLOAD_CONCURRENCY ? limit : undefined;
+};

@@ -102,6 +102,112 @@ describe('OpenAICompatibleSpeechProvider', () => {
     }
   });
 
+  it('keeps 20 RPM and serves playback ahead of offline work with a cap of 50', async () => {
+    vi.useFakeTimers();
+    try {
+      services = [
+        service({ id: 'priority-test', requestsPerMinute: 20, offlineDownloadConcurrency: 50 }),
+      ];
+      fetchMock.mockImplementation(async () => audioResponse());
+      const signal = new AbortController().signal;
+      const voice = 'priority-test:alloy';
+      const start = (text: string, order: number) =>
+        provider.synthesize(req(voice, text), signal, { download: { order } });
+      const jobs = [
+        start('Chapter one, first batch.', 1),
+        start('Chapter two, first batch.', 2),
+        start('Chapter one, second batch.', 1),
+        provider.synthesize(req(voice, 'Play now.'), signal),
+      ];
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(6000);
+      await Promise.all(jobs);
+      expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).input)).toEqual([
+        'Chapter one, first batch.',
+        'Play now.',
+        'Chapter one, second batch.',
+        'Chapter two, first batch.',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([1, 50])('admits at most %i offline requests with no RPM configured', async (cap) => {
+    services = [service({ id: `cap-${cap}`, offlineDownloadConcurrency: cap })];
+    const gate = Promise.withResolvers<void>();
+    fetchMock.mockImplementation(async () => {
+      await gate.promise;
+      return audioResponse();
+    });
+    const signal = new AbortController().signal;
+    const jobs = Array.from({ length: cap + 1 }, (_, i) =>
+      provider.synthesize(req(`cap-${cap}:alloy`, `Sentence ${i}`), signal, {
+        download: { order: 0 },
+      }),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(cap);
+    gate.resolve();
+    await Promise.all(jobs);
+    expect(fetchMock).toHaveBeenCalledTimes(cap + 1);
+  });
+
+  it('promotes an offline sentence when playback needs the same cache entry', async () => {
+    vi.useFakeTimers();
+    try {
+      services = [service({ id: 'promoted', requestsPerMinute: 20 })];
+      fetchMock.mockImplementation(async () => audioResponse());
+      const signal = new AbortController().signal;
+      const cache = new CachingProvider(provider, { get: async () => null, put: async () => {} });
+      const speak = (text: string, order: number) =>
+        cache.synthesize(req('promoted:alloy', text), signal, { download: { order } });
+      const first = speak('First.', 0);
+      await vi.advanceTimersByTimeAsync(0);
+      const nextChapter = speak('Next chapter.', 0);
+      const queued = speak('Play this sentence.', 1);
+      const listen = cache.synthesize(req('promoted:alloy', 'Play this sentence.'), signal);
+      await vi.advanceTimersByTimeAsync(6000);
+      await Promise.all([first, queued, listen, nextChapter]);
+      expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).input)).toEqual([
+        'First.',
+        'Play this sentence.',
+        'Next chapter.',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('honors Retry-After across requests for the same service', async () => {
+    vi.useFakeTimers();
+    try {
+      services = [service({ id: 'paused', requestsPerMinute: 20 })];
+      fetchMock
+        .mockResolvedValueOnce(new Response('', { status: 429, headers: { 'Retry-After': '10' } }))
+        .mockImplementation(async () => audioResponse());
+      const signal = new AbortController().signal;
+      const first = expect(
+        provider.synthesize(req('paused:alloy', 'Rate limited.'), signal),
+      ).rejects.toThrow('429');
+      const onRateLimit = vi.fn();
+      const next = provider.synthesize(req('paused:alloy', 'Later.'), signal, {
+        download: { order: 0, onRateLimit },
+      });
+      await first;
+      await vi.advanceTimersByTimeAsync(9999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(onRateLimit).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await next;
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('splits an overlong sentence at Unicode character boundaries and rejoins its audio', async () => {
     services = [service({ maxSynthesisCharacters: 4, responseFormat: 'wav' })];
     fetchMock

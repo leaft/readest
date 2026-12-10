@@ -374,10 +374,10 @@ export class BookTTSCacheStore implements TTSCacheStore {
     if (bookHash) await this.#syncDownloadMarker(bookHash, opened.store);
   }
 
-  async clearDownloads(): Promise<void> {
+  async clearDownloads(sections?: number[]): Promise<void> {
     const opened = await this.#open();
     if (!opened) return;
-    await opened.store.clearDownloads();
+    await opened.store.clearDownloads(sections);
     const bookHash = this.#getBookHash();
     if (bookHash) await this.#syncDownloadMarker(bookHash, opened.store);
   }

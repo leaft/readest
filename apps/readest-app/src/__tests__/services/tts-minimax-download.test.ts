@@ -33,7 +33,7 @@ const service = {
 const batchWav =
   '524946463000000057415645666d74201000000001000100e8030000d007000002001000646174610c000000110022003300440055006600';
 
-const setup = async () => {
+const setup = async (source = sentences) => {
   const entries = new Map<string, TTSCacheEntry>();
   const store = {
     get: async (key: string) => entries.get(key) ?? null,
@@ -53,9 +53,40 @@ const setup = async () => {
   );
   const client = new BufferedTTSClient(provider);
   await client.init();
-  const downloader = new TTSDownloader({ enumerateSection: async () => sentences }, client);
+  const downloader = new TTSDownloader({ enumerateSection: async () => source }, client);
   return { downloader, provider, store };
 };
+
+test('starts a second batch in the same chapter before the first one returns', async () => {
+  const more = ['甲甲。', '乙乙。', '丙丙。', '丁丁。'].map((text, ordinal) => ({
+    text,
+    ordinal,
+    lang: 'zh-CN',
+    label: `0:${ordinal}`,
+  }));
+  const { downloader } = await setup(more);
+  const first = Promise.withResolvers<Response>();
+  fetchMock.mockReset().mockImplementation(async (_url: string, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.text === '甲甲。\n乙乙。') return first.promise;
+    return Response.json({ data: { audio: 'aabb' } });
+  });
+  const signal = new AbortController();
+  const download = downloader.download([0], undefined, signal.signal);
+  try {
+    await vi.waitFor(
+      () => {
+        const texts = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).text);
+        expect(texts).toContain('丙丙。\n丁丁。');
+      },
+      { timeout: 200 },
+    );
+  } finally {
+    signal.abort();
+    first.resolve(Response.json({ data: { audio: 'aabb' } }));
+    await download;
+  }
+});
 
 test('downloads nearby sentences in a single billed request and reuses each original cache key', async () => {
   const { downloader, provider, store } = await setup();
@@ -151,5 +182,41 @@ test('leaves previously cached audio in place and does not batch across its sent
   expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).text)).toEqual([
     texts[0],
     texts[2],
+  ]);
+});
+
+test('counts a shared sentence only once when two chapters finish together', async () => {
+  const { downloader, store } = await setup(sentences.slice(0, 2));
+  const waitForWrites = Promise.withResolvers<void>();
+  const put = store.put;
+  const write = vi.spyOn(store, 'put').mockImplementation(async (key, result) => {
+    await waitForWrites.promise;
+    await put(key, result);
+  });
+  fetchMock.mockReset().mockImplementation(async (url: string) =>
+    url.endsWith('timings.json')
+      ? Response.json([
+          { text: '甲甲。', time_begin: 0, time_end: 2 },
+          { text: '乙乙。', time_begin: 4, time_end: 6 },
+        ])
+      : Response.json({
+          data: { audio: batchWav, subtitle_file: 'https://cdn.example.test/timings.json' },
+        }),
+  );
+  const onStored = vi.fn();
+  const work = Promise.all([
+    downloader.download([0], undefined, undefined, { order: 0, onStored }),
+    downloader.download([1], undefined, undefined, { order: 1, onStored }),
+  ]);
+  try {
+    await vi.waitFor(() => expect(write).toHaveBeenCalled());
+  } finally {
+    waitForWrites.resolve();
+    await work;
+  }
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(onStored.mock.calls).toEqual([
+    [3, 3],
+    [3, 3],
   ]);
 });

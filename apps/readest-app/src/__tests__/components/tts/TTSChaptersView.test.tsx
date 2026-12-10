@@ -20,7 +20,7 @@ vi.mock('@/utils/book', () => ({
 import TTSChaptersView from '@/app/reader/components/tts/TTSChaptersView';
 import type { UseTTSDownloadsResult } from '@/app/reader/hooks/useTTSDownloads';
 import type { DownloadChapter } from '@/services/tts/downloadChapters';
-import type { TTSDownloadItem } from '@/store/ttsDownloadStore';
+import { useTTSDownloadStore, type TTSDownloadItem } from '@/store/ttsDownloadStore';
 
 const chapters: DownloadChapter[] = [
   { key: 'a', label: 'Chapter One', depth: 0, startSection: 0, endSection: 1 },
@@ -73,7 +73,23 @@ const withItems = (items: TTSDownloadItem[]) => ({
 describe('TTSChaptersView', () => {
   afterEach(() => {
     cleanup();
+    useTTSDownloadStore.setState({ items: {}, outputByBook: {} });
     Element.prototype.scrollIntoView = originalScrollIntoView;
+  });
+
+  test('shows newly playable audio in the last minute and the download rate', () => {
+    const item = makeItem('a', 'in_progress', 3, 10);
+    useTTSDownloadStore.setState({ items: { [item.id]: item } });
+    useTTSDownloadStore.getState().addOutput('book', 4800, 12 * 60_000);
+    render(
+      <TTSChaptersView
+        downloads={makeDownloads(withItems([item]))}
+        activeSectionIndex={null}
+        isEink={false}
+      />,
+    );
+    expect(screen.getByText('Downloading · 4,800 characters/min')).toBeTruthy();
+    expect(screen.getByText('Last minute: 12 min of playable audio added')).toBeTruthy();
   });
 
   test('lists every chapter with a download control', () => {

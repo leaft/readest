@@ -1,6 +1,10 @@
 import type { ReplicaAdapter } from '@/services/sync/replicaRegistry';
 import type { ReplicaRow } from '@/types/replica';
-import { type CustomTTSService, readSynthesisLimit } from '@/types/customTTS';
+import {
+  type CustomTTSService,
+  readOfflineDownloadConcurrency,
+  readSynthesisLimit,
+} from '@/types/customTTS';
 import { defaultComputeId, unwrap } from './helpers';
 
 export const CUSTOM_TTS_KIND = 'custom_tts';
@@ -33,8 +37,13 @@ const toService = (id: string, get: (key: string) => unknown): CustomTTSService 
   }
   const requestsPerMinute = readSynthesisLimit(get('requestsPerMinute'));
   const maxSynthesisCharacters = readSynthesisLimit(get('maxSynthesisCharacters'));
+  const offlineDownloadConcurrency = readOfflineDownloadConcurrency(
+    get('offlineDownloadConcurrency'),
+  );
   if (requestsPerMinute !== undefined) service.requestsPerMinute = requestsPerMinute;
   if (maxSynthesisCharacters !== undefined) service.maxSynthesisCharacters = maxSynthesisCharacters;
+  if (offlineDownloadConcurrency !== undefined)
+    service.offlineDownloadConcurrency = offlineDownloadConcurrency;
   if (get('disabled') === true) service.disabled = true;
   return service;
 };
@@ -59,6 +68,8 @@ export const customTTSAdapter: ReplicaAdapter<CustomTTSService> = {
     fields['disabled'] = s.disabled ?? false;
     fields['requestsPerMinute'] = readSynthesisLimit(s.requestsPerMinute) ?? null;
     fields['maxSynthesisCharacters'] = readSynthesisLimit(s.maxSynthesisCharacters) ?? null;
+    fields['offlineDownloadConcurrency'] =
+      readOfflineDownloadConcurrency(s.offlineDownloadConcurrency) ?? null;
     // Plaintext here; replicaCryptoMiddleware encrypts (or drops) it.
     if (s.apiKey !== undefined) fields['apiKey'] = s.apiKey;
     return fields;

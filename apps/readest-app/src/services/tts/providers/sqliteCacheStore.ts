@@ -188,6 +188,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   #packFs: TTSPackFs | null;
   #ready: Promise<void> | null = null;
   #compaction: Promise<number> = Promise.resolve(0);
+  #writes: Promise<unknown> = Promise.resolve();
   #pendingTouches = new Map<string, number>();
   #pendingPackTouches = new Map<number, number>();
 
@@ -367,21 +368,23 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     const fits = await this.#evictUntilFits(size, key);
     if (!fits && !activeDownload) return;
     const timestamp = this.#now();
-    await this.#db.execute(
-      `INSERT OR REPLACE INTO entries
+    await this.#write(() =>
+      this.#db.execute(
+        `INSERT OR REPLACE INTO entries
          (key, provider, voice, audio, boundaries, duration_ms, size, created_at, accessed_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        key,
-        meta?.provider ?? '',
-        meta?.voice ?? '',
-        new Uint8Array(entry.audio),
-        JSON.stringify(entry.boundaries),
-        entry.durationMs ?? null,
-        size,
-        timestamp,
-        timestamp,
-      ],
+        [
+          key,
+          meta?.provider ?? '',
+          meta?.voice ?? '',
+          new Uint8Array(entry.audio),
+          JSON.stringify(entry.boundaries),
+          entry.durationMs ?? null,
+          size,
+          timestamp,
+          timestamp,
+        ],
+      ),
     );
   }
 
@@ -390,37 +393,39 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   // or text changes reshape marks rarely; section edits do) resets them.
   async registerSectionMarks(section: number, marks: string[]): Promise<void> {
     await this.#ensureSchema();
-    const fingerprint = md5(JSON.stringify(marks));
-    const existing = await this.#db.select<DatabaseRow & { fingerprint: string }>(
-      'SELECT fingerprint FROM manifests WHERE section = ?',
-      [section],
-    );
-    if (existing[0]?.fingerprint === fingerprint) return;
-    await this.#db.execute('INSERT OR REPLACE INTO manifests VALUES (?, ?, ?)', [
-      section,
-      fingerprint,
-      this.#now(),
-    ]);
-    // Idempotent per row instead of DELETE-then-INSERT: two concurrent
-    // registrations of the same section (live enumeration + a download, or a
-    // re-run) would otherwise both delete and then collide on the
-    // (section, ordinal) primary key. UPSERT keeps each ordinal unique and
-    // preserves a key already recorded for an unchanged mark; a trailing
-    // DELETE trims ordinals left over from a shorter new manifest.
-    // Many rows per statement: each is a round trip to the database worker.
-    for (let start = 0; start < marks.length; start += BATCH_ROWS) {
-      const batch = marks.slice(start, start + BATCH_ROWS);
-      await this.#db.execute(
-        `INSERT INTO manifest_marks (section, ordinal, mark, key)
-         VALUES ${batch.map(() => '(?, ?, ?, NULL)').join(', ')}
-         ON CONFLICT(section, ordinal) DO UPDATE SET mark = excluded.mark`,
-        batch.flatMap((mark, i) => [section, start + i, mark]),
+    await this.#write(async () => {
+      const fingerprint = md5(JSON.stringify(marks));
+      const existing = await this.#db.select<DatabaseRow & { fingerprint: string }>(
+        'SELECT fingerprint FROM manifests WHERE section = ?',
+        [section],
       );
-    }
-    await this.#db.execute('DELETE FROM manifest_marks WHERE section = ? AND ordinal >= ?', [
-      section,
-      marks.length,
-    ]);
+      if (existing[0]?.fingerprint === fingerprint) return;
+      await this.#db.execute('INSERT OR REPLACE INTO manifests VALUES (?, ?, ?)', [
+        section,
+        fingerprint,
+        this.#now(),
+      ]);
+      // Idempotent per row instead of DELETE-then-INSERT: two concurrent
+      // registrations of the same section (live enumeration + a download, or a
+      // re-run) would otherwise both delete and then collide on the
+      // (section, ordinal) primary key. UPSERT keeps each ordinal unique and
+      // preserves a key already recorded for an unchanged mark; a trailing
+      // DELETE trims ordinals left over from a shorter new manifest.
+      // Many rows per statement: each is a round trip to the database worker.
+      for (let start = 0; start < marks.length; start += BATCH_ROWS) {
+        const batch = marks.slice(start, start + BATCH_ROWS);
+        await this.#db.execute(
+          `INSERT INTO manifest_marks (section, ordinal, mark, key)
+           VALUES ${batch.map(() => '(?, ?, ?, NULL)').join(', ')}
+           ON CONFLICT(section, ordinal) DO UPDATE SET mark = excluded.mark`,
+          batch.flatMap((mark, i) => [section, start + i, mark]),
+        );
+      }
+      await this.#db.execute('DELETE FROM manifest_marks WHERE section = ? AND ordinal >= ?', [
+        section,
+        marks.length,
+      ]);
+    });
   }
 
   // The client observed the sentence at this ordinal actually synthesizing
@@ -428,28 +433,31 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   // the timeline enumeration ordinal is unique within the section.
   async recordMarkKey(section: number, ordinal: number, key: string): Promise<void> {
     await this.#ensureSchema();
-    await this.#db.execute('UPDATE manifest_marks SET key = ? WHERE section = ? AND ordinal = ?', [
-      key,
-      section,
-      ordinal,
-    ]);
+    await this.#write(async () => {
+      await this.#db.execute(
+        'UPDATE manifest_marks SET key = ? WHERE section = ? AND ordinal = ?',
+        [key, section, ordinal],
+      );
+    });
   }
   // recordMarkKey for many ordinals of a section, in a few statements.
   async recordMarkKeys(section: number, marks: { ordinal: number; key: string }[]): Promise<void> {
     await this.#ensureSchema();
-    for (let start = 0; start < marks.length; start += BATCH_ROWS) {
-      const batch = marks.slice(start, start + BATCH_ROWS);
-      await this.#db.execute(
-        `UPDATE manifest_marks
-            SET key = CASE ordinal ${batch.map(() => 'WHEN ? THEN ?').join(' ')} END
-          WHERE section = ? AND ordinal IN (${batch.map(() => '?').join(', ')})`,
-        [
-          ...batch.flatMap(({ ordinal, key }) => [ordinal, key]),
-          section,
-          ...batch.map(({ ordinal }) => ordinal),
-        ],
-      );
-    }
+    await this.#write(async () => {
+      for (let start = 0; start < marks.length; start += BATCH_ROWS) {
+        const batch = marks.slice(start, start + BATCH_ROWS);
+        await this.#db.execute(
+          `UPDATE manifest_marks
+              SET key = CASE ordinal ${batch.map(() => 'WHEN ? THEN ?').join(' ')} END
+            WHERE section = ? AND ordinal IN (${batch.map(() => '?').join(', ')})`,
+          [
+            ...batch.flatMap(({ ordinal, key }) => [ordinal, key]),
+            section,
+            ...batch.map(({ ordinal }) => ordinal),
+          ],
+        );
+      }
+    });
   }
 
   // Explicit downloads are durable user data, not disposable warm-cache
@@ -513,19 +521,26 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     );
   }
 
-  async #transaction(action: () => Promise<void>): Promise<void> {
-    await this.#db.execute('BEGIN');
-    try {
-      await action();
-      await this.#db.execute('COMMIT');
-    } catch (err) {
+  // Multiple chapters share one SQLite connection. Queue writes so an
+  // unrelated audio insert cannot join (or be rolled back with) another
+  // chapter's transaction.
+  #write<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.#writes.then(action);
+    this.#writes = result.catch(() => {});
+    return result;
+  }
+
+  #transaction(action: () => Promise<void>): Promise<void> {
+    return this.#write(async () => {
+      await this.#db.execute('BEGIN');
       try {
-        await this.#db.execute('ROLLBACK');
-      } catch {
-        // No open transaction to roll back.
+        await action();
+        await this.#db.execute('COMMIT');
+      } catch (err) {
+        await this.#db.execute('ROLLBACK').catch(() => {});
+        throw err;
       }
-      throw err;
-    }
+    });
   }
 
   async hasDownloads(): Promise<boolean> {
@@ -538,18 +553,31 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
 
   // Remove the chosen downloads, preserving sentences shared with other
   // chapter packs or referenced by the ordinary playback cache.
-  async clearDownloads(sections?: number[]): Promise<void> {
+  clearDownloads(sections?: number[]): Promise<void> {
+    const pending = this.#compaction
+      .catch(() => 0)
+      .then(async () => {
+        await this.#clearDownloads(sections);
+        return 0;
+      });
+    this.#compaction = pending;
+    return pending.then(() => undefined);
+  }
+
+  async #clearDownloads(sections?: number[]): Promise<void> {
     await this.#ensureSchema();
     await this.#flushTouches();
-    const selection = sections ? JSON.stringify(sections) : null;
-    const selected = await this.#db.select<DatabaseRow & { section: number }>(
-      `SELECT section FROM pinned_sections
-        WHERE (active > 0 OR pinned = 1)
-          AND (? IS NULL OR section IN (SELECT value FROM json_each(?)))`,
-      [selection, selection],
-    );
+    // A cancelled chapter has already released its active pin. An explicit
+    // chapter selection must still clear its manifest and loose audio.
+    const selected =
+      sections ??
+      (
+        await this.#db.select<DatabaseRow & { section: number }>(
+          'SELECT section FROM pinned_sections WHERE active > 0 OR pinned = 1',
+        )
+      ).map(({ section }) => section);
     if (!selected.length) return;
-    const sectionList = JSON.stringify(selected.map(({ section }) => section));
+    const sectionList = JSON.stringify(selected);
     const selectedSections = 'SELECT value FROM json_each(?)';
     const packs = await this.#db.select<DatabaseRow & { id: number }>(
       `SELECT id FROM packs WHERE section IN (${selectedSections})`,
@@ -784,57 +812,52 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
 
     const timestamp = this.#now();
     try {
-      await this.#db.execute('BEGIN');
-      await this.#db.execute(
-        `INSERT INTO packs
-           (section, fingerprint, keys_fingerprint, path, size, created_at, accessed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          sidecar.section,
-          manifestFingerprint,
-          sidecar.keysFingerprint,
-          finalName,
-          sidecar.totalSize,
-          timestamp,
-          timestamp,
-        ],
-      );
-      const packIds = await this.#db.select<DatabaseRow & { id: number }>(
-        'SELECT id FROM packs WHERE path = ?',
-        [finalName],
-      );
-      const packId = packIds[0]!.id;
-      for (const entry of sidecar.entries) {
+      await this.#transaction(async () => {
         await this.#db.execute(
-          `INSERT INTO entries
-             (key, provider, voice, audio, pack_id, pack_offset, pack_length,
-              boundaries, duration_ms, size, created_at, accessed_at)
-           VALUES (?, '', '', NULL, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(key) DO UPDATE SET
-             audio = NULL, pack_id = excluded.pack_id,
-             pack_offset = excluded.pack_offset, pack_length = excluded.pack_length`,
+          `INSERT INTO packs
+             (section, fingerprint, keys_fingerprint, path, size, created_at, accessed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
           [
-            entry.key,
-            packId,
-            entry.offset,
-            entry.length,
-            JSON.stringify(entry.boundaries),
-            entry.durationMs ?? null,
-            entry.length,
+            sidecar.section,
+            manifestFingerprint,
+            sidecar.keysFingerprint,
+            finalName,
+            sidecar.totalSize,
             timestamp,
             timestamp,
           ],
         );
-      }
-      await this.#db.execute('COMMIT');
+        const packIds = await this.#db.select<DatabaseRow & { id: number }>(
+          'SELECT id FROM packs WHERE path = ?',
+          [finalName],
+        );
+        const packId = packIds[0]!.id;
+        for (const entry of sidecar.entries) {
+          await this.#db.execute(
+            `INSERT INTO entries
+               (key, provider, voice, audio, pack_id, pack_offset, pack_length,
+                boundaries, duration_ms, size, created_at, accessed_at)
+             VALUES (?, '', '', NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET
+               audio = NULL, pack_id = excluded.pack_id,
+               pack_offset = excluded.pack_offset, pack_length = excluded.pack_length`,
+            [
+              entry.key,
+              packId,
+              entry.offset,
+              entry.length,
+              JSON.stringify(entry.boundaries),
+              entry.durationMs ?? null,
+              entry.length,
+              timestamp,
+              timestamp,
+            ],
+          );
+        }
+      });
       return true;
     } catch (err) {
       console.warn('TTS pack transaction failed; keeping loose rows', err);
-      try {
-        await this.#db.execute('ROLLBACK');
-      } catch {
-        // No open transaction to roll back.
-      }
       await packFs.remove(finalName).catch(() => {});
       await packFs.remove(packSidecarName(finalName)).catch(() => {});
       return false;
@@ -1166,7 +1189,9 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
         await this.#transferSharedEntriesOnPackDeletion([oldestPack!.id]);
         total -= oldestPack!.size;
       } else {
-        await this.#db.execute('DELETE FROM entries WHERE key = ?', [oldestLoose!.key]);
+        await this.#write(() =>
+          this.#db.execute('DELETE FROM entries WHERE key = ?', [oldestLoose!.key]),
+        );
         total -= oldestLoose!.size;
       }
     }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { MdChevronLeft, MdChevronRight } from 'react-icons/md';
 import Dialog from '@/components/Dialog';
+import TTSDownloadSpeed from '@/components/TTSDownloadSpeed';
 import { useEnv } from '@/context/EnvContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { chapterSections } from '@/services/tts/downloadChapters';
@@ -10,6 +11,7 @@ import {
   listBookTTSDownloads,
 } from '@/services/tts/providers/bookCacheStore';
 import { useLibraryStore } from '@/store/libraryStore';
+import { useTTSDownloadStore } from '@/store/ttsDownloadStore';
 import { formatBytes } from '@/utils/book';
 
 const OPEN_EVENT = 'readest-show-offline-audio';
@@ -25,6 +27,7 @@ export const OfflineAudioWindow = () => {
   const _ = useTranslation();
   const { appService } = useEnv();
   const library = useLibraryStore((state) => state.library);
+  const queued = useTTSDownloadStore((state) => state.items);
   const [isOpen, setIsOpen] = useState(false);
   const [downloads, setDownloads] = useState<Map<string, number>>();
   const [bookHash, setBookHash] = useState<string>();
@@ -33,6 +36,8 @@ export const OfflineAudioWindow = () => {
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
   const book = library.find((item) => item.hash === bookHash);
+  const active = Object.values(queued).filter((item) => item.status === 'in_progress');
+  const activeIds = active.map((item) => item.id).join(',');
 
   useEffect(() => {
     const open = () => setIsOpen(true);
@@ -55,7 +60,7 @@ export const OfflineAudioWindow = () => {
     return () => {
       closed = true;
     };
-  }, [appService, isOpen]);
+  }, [activeIds, appService, isOpen]);
 
   useEffect(() => {
     if (!isOpen || !appService || !bookHash) return;
@@ -79,10 +84,15 @@ export const OfflineAudioWindow = () => {
     };
     // The translation function is recreated during each render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appService, book, bookHash, isOpen]);
+  }, [activeIds, appService, book, bookHash, isOpen]);
 
   const titleOf = (hash: string) => library.find((item) => item.hash === hash)?.title || hash;
-  const rows = [...(downloads ?? [])].sort(([a], [b]) => titleOf(a).localeCompare(titleOf(b)));
+  const rowsByBook = new Map(downloads);
+  for (const item of active) {
+    if (!rowsByBook.has(item.bookHash)) rowsByBook.set(item.bookHash, 0);
+  }
+  const rows = [...rowsByBook].sort(([a], [b]) => titleOf(a).localeCompare(titleOf(b)));
+  const inBook = active.filter((item) => item.bookHash === bookHash);
 
   const deleteAudio = async () => {
     if (!appService || !selection || deleting) return;
@@ -95,9 +105,11 @@ export const OfflineAudioWindow = () => {
         import('@/services/tts/ttsDownloadManager'),
         import('@/services/tts/TTSSessionManager'),
       ]);
-      await ttsDownloadManager.removeBook(bookHash, sections);
-      await ttsSessionManager.stopBook(bookHash);
-      await clearBookTTSDownloads(appService, bookHash, sections);
+      if (!(sections && (await ttsDownloadManager.clearAttachedSections(bookHash, sections)))) {
+        await ttsDownloadManager.removeBook(bookHash, sections);
+        await ttsSessionManager.stopBook(bookHash);
+        await clearBookTTSDownloads(appService, bookHash, sections);
+      }
       if (chapter) setChapters((saved) => saved?.filter((row) => row.key !== chapter.key));
       setSelection(undefined);
       setDownloads(await listBookTTSDownloads(appService));
@@ -147,6 +159,16 @@ export const OfflineAudioWindow = () => {
               {_(error)}
             </p>
           )}
+          {bookHash && !selection && <TTSDownloadSpeed bookHash={bookHash} />}
+          {!selection &&
+            inBook
+              .filter((item) => !chapters?.some((chapter) => chapter.key === item.chapterKey))
+              .map((item) => (
+                <p key={item.id} className='text-base-content/70 text-sm'>
+                  {item.label} ·{' '}
+                  {_('Downloading {{done}}/{{total}}', { done: item.done, total: item.total })}
+                </p>
+              ))}
           {selection ? (
             <>
               <p>
@@ -176,7 +198,7 @@ export const OfflineAudioWindow = () => {
           ) : bookHash ? (
             !chapters ? (
               !error && <p role='status'>{_('Loading…')}</p>
-            ) : chapters.length === 0 ? (
+            ) : chapters.length === 0 && !inBook.length ? (
               <p>{_('No offline audio downloads')}</p>
             ) : (
               <ul className='divide-base-300 divide-y'>
@@ -185,7 +207,17 @@ export const OfflineAudioWindow = () => {
                     <div className='min-w-0' style={{ paddingInlineStart: chapter.depth * 12 }}>
                       <p className='truncate font-medium'>{chapter.label}</p>
                       <p className='text-base-content/60 text-sm'>
-                        {chapter.complete ? _('Downloaded') : _('Partly downloaded')}
+                        {(() => {
+                          const item = inBook.find((row) => row.chapterKey === chapter.key);
+                          return item
+                            ? _('Downloading {{done}}/{{total}}', {
+                                done: item.done,
+                                total: item.total,
+                              })
+                            : chapter.complete
+                              ? _('Downloaded')
+                              : _('Partly downloaded');
+                        })()}
                       </p>
                     </div>
                     <button
@@ -221,6 +253,7 @@ export const OfflineAudioWindow = () => {
                           {formatBytes(bytes)}
                         </span>
                       )}
+                      <TTSDownloadSpeed bookHash={hash} />
                     </span>
                     <MdChevronRight size={22} className='shrink-0 rtl:-scale-x-100' />
                   </button>

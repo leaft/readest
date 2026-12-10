@@ -24,6 +24,37 @@ describe('SqliteTTSCacheStore', () => {
     return new SqliteTTSCacheStore(db, { budgetBytes, now: () => now++ });
   };
 
+  test('allows two chapter downloads to pin and record audio concurrently', async () => {
+    const store = makeStore(1024 * 1024);
+    await Promise.all([store.beginDownloadSections([1]), store.beginDownloadSections([2])]);
+    await Promise.all(
+      [1, 2].map(async (section) => {
+        const key = `chapter-${section}`;
+        await store.registerSectionMarks(section, ['0:0']);
+        await store.put(key, entry(8));
+        await store.recordMarkKey(section, 0, key);
+      }),
+    );
+    const statuses = await store.getSectionStatuses();
+    expect(statuses.get(1)).toMatchObject({ recorded: 1, active: true });
+    expect(statuses.get(2)).toMatchObject({ recorded: 1, active: true });
+  });
+
+  test('deletes a cancelled partial chapter and leaves another active chapter intact', async () => {
+    const store = makeStore(1024 * 1024);
+    await store.beginDownloadSections([1, 2]);
+    for (const section of [1, 2]) {
+      const key = `download-${section}`;
+      await store.registerSectionMarks(section, ['0:0', '0:1']);
+      await store.put(key, entry(8));
+      await store.recordMarkKey(section, 0, key);
+    }
+    await store.cancelDownloadSections([1]);
+    await store.clearDownloads([1]);
+    expect(await store.cachedKeys(['download-1', 'download-2'])).toEqual(new Set(['download-2']));
+    expect((await store.getSectionStatuses()).get(2)).toMatchObject({ active: true, recorded: 1 });
+  });
+
   test('registers a long section in a few statements, keeping recorded keys', async () => {
     const store = makeStore(1024 * 1024);
     const marks = Array.from({ length: 300 }, (_, i) => `0:s${i}`);

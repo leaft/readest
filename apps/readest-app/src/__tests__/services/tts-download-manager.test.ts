@@ -17,12 +17,14 @@ const chapter = (key: string, startSection: number, endSection: number): Downloa
   endSection,
 });
 
-const makeController = () => {
+const makeController = (parallelChapters = false) => {
   const packed = new Set<number>();
   const beginDownloadSections = vi.fn().mockResolvedValue(undefined);
   const completeDownloadSections = vi.fn().mockResolvedValue(undefined);
   const cancelDownloadSections = vi.fn().mockResolvedValue(undefined);
+  const clearDownloads = vi.fn().mockResolvedValue(undefined);
   const downloader = {
+    parallelChapters,
     download: vi
       .fn()
       .mockImplementation(
@@ -53,6 +55,7 @@ const makeController = () => {
     beginDownloadSections,
     completeDownloadSections,
     cancelDownloadSections,
+    clearDownloads,
   };
   return {
     downloader,
@@ -61,18 +64,67 @@ const makeController = () => {
     beginDownloadSections,
     completeDownloadSections,
     cancelDownloadSections,
+    clearDownloads,
   };
 };
 
 describe('TTSDownloadManager', () => {
   beforeEach(() => {
-    useTTSDownloadStore.setState({ items: {} });
+    useTTSDownloadStore.setState({ items: {}, outputByBook: {} });
     localStorage.clear();
   });
 
   afterEach(() => {
-    useTTSDownloadStore.setState({ items: {} });
+    useTTSDownloadStore.setState({ items: {}, outputByBook: {} });
     localStorage.clear();
+  });
+
+  test('prepares the next custom chapter and records out-of-order section progress once', async () => {
+    const { downloader, controller, packed } = makeController(true);
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    downloader.download.mockImplementation(async (sections, progress, _signal, options) => {
+      if (sections[0] === 0) {
+        progress({ sectionIndex: 0, done: 1, total: 3, synthesized: 1 });
+        progress({ sectionIndex: 1, done: 1, total: 2, synthesized: 1 });
+        progress({ sectionIndex: 0, done: 2, total: 3, synthesized: 2 });
+        options.onStored(100, 6_000);
+        await first.promise;
+      } else {
+        await second.promise;
+      }
+      for (const section of sections) packed.add(section);
+      return { completed: sections, skipped: [], synthesized: 0 };
+    });
+    const manager = new TTSDownloadManager();
+    manager.queueAll('book', [chapter('a', 0, 2), chapter('b', 2, 3)]);
+    manager.attachController('book', () => controller);
+    try {
+      await vi.waitFor(() => expect(downloader.download).toHaveBeenCalledTimes(2), {
+        timeout: 200,
+      });
+      const state = useTTSDownloadStore.getState();
+      expect(state.itemForChapter('book', 'a')).toMatchObject({ done: 3, total: 5 });
+      expect(state.outputByBook['book']?.samples).toMatchObject([
+        { characters: 100, audioMs: 6_000 },
+      ]);
+      expect(downloader.download.mock.calls[0]![3].order).toBeLessThan(
+        downloader.download.mock.calls[1]![3].order,
+      );
+      second.resolve();
+      await vi.waitFor(() =>
+        expect(useTTSDownloadStore.getState().itemForChapter('book', 'b')).toBeUndefined(),
+      );
+      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')?.status).toBe(
+        'in_progress',
+      );
+    } finally {
+      first.resolve();
+      second.resolve();
+      await vi.waitFor(() =>
+        expect(useTTSDownloadStore.getState().itemsForBook('book')).toHaveLength(0),
+      );
+    }
   });
 
   test('processes queued chapters in order, one at a time', async () => {
@@ -126,6 +178,34 @@ describe('TTSDownloadManager', () => {
     const state = useTTSDownloadStore.getState();
     expect(state.itemForChapter('book', 'a')).toBeUndefined();
     expect(state.itemForChapter('book', 'b')?.status).toBe('pending');
+  });
+
+  test('deleting an attached chapter waits for its last write while another chapter continues', async () => {
+    const { downloader, controller, clearDownloads, packed } = makeController(true);
+    const releases = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const signals: AbortSignal[] = [];
+    downloader.download.mockImplementation(async ([section], _progress, signal) => {
+      signals[section] = signal;
+      await releases[section]!.promise;
+      if (!signal.aborted) packed.add(section);
+      return { completed: [], skipped: [], synthesized: 0 };
+    });
+    const manager = new TTSDownloadManager();
+    manager.queueAll('book', [chapter('a', 0, 1), chapter('b', 1, 2)]);
+    manager.attachController('book', () => controller);
+    await vi.waitFor(() => expect(signals).toHaveLength(2));
+    const clearing = manager.clearAttachedSections('book', [0]);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(false);
+    expect(clearDownloads).not.toHaveBeenCalled();
+    releases[0]!.resolve();
+    await expect(clearing).resolves.toBe(true);
+    expect(clearDownloads).toHaveBeenCalledWith([0]);
+    expect(useTTSDownloadStore.getState().itemForChapter('book', 'b')?.status).toBe('in_progress');
+    releases[1]!.resolve();
+    await vi.waitFor(() =>
+      expect(useTTSDownloadStore.getState().itemsForBook('book')).toHaveLength(0),
+    );
   });
 
   test('an incomplete chapter blocks its successor until the user skips it', async () => {
@@ -575,7 +655,12 @@ describe('TTSDownloadManager', () => {
     manager.queueChapter('book', chapter('a', 0, 1));
 
     await vi.waitFor(() =>
-      expect(downloader.download).toHaveBeenCalledWith([0], expect.anything(), expect.anything()),
+      expect(downloader.download).toHaveBeenCalledWith(
+        [0],
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+      ),
     );
     await vi.waitFor(() =>
       expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')).toBeUndefined(),

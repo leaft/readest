@@ -24,6 +24,7 @@ import {
   SpeechSynthesisPermanentError,
   SpeechSynthesisRequest,
   SpeechSynthesisResult,
+  type DownloadSynthesisOptions,
 } from './providers/types';
 import { TTSAudioBuffer, WebAudioPlayer, WebAudioPlayerEvent } from './WebAudioPlayer';
 
@@ -170,6 +171,7 @@ export class BufferedTTSClient implements TTSClient {
     voiceId: string,
     signal: AbortSignal,
     maxAttempts = 3,
+    download?: DownloadSynthesisOptions,
   ): Promise<{ data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined> => {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -180,6 +182,7 @@ export class BufferedTTSClient implements TTSClient {
         const { audio, boundaries } = await this.provider.synthesize(
           { lang, text, voice: voiceId, pitch: this.#pitch },
           signal,
+          ...(download ? [{ download }] : []),
         );
         return { data: audio, boundaries };
       } catch (err) {
@@ -783,6 +786,7 @@ export class BufferedTTSClient implements TTSClient {
   async prefetchSentences(
     sentences: { lang: string; text: string }[],
     signal?: AbortSignal,
+    download?: DownloadSynthesisOptions,
   ): Promise<boolean> {
     if (!this.provider.prefetch) return false;
     const reqs: SpeechSynthesisRequest[] = [];
@@ -790,7 +794,12 @@ export class BufferedTTSClient implements TTSClient {
       const voice = await this.getVoiceIdFromLang(lang);
       reqs.push({ lang, text, voice, pitch: this.#pitch });
     }
-    this.provider.prefetch(reqs, 'download', signal ?? new AbortController().signal);
+    this.provider.prefetch(
+      reqs,
+      'download',
+      signal ?? new AbortController().signal,
+      ...(download ? [{ download }] : []),
+    );
     return true;
   }
 
@@ -799,6 +808,7 @@ export class BufferedTTSClient implements TTSClient {
     sentences: { ordinal: number; lang: string; text: string }[],
     signal: AbortSignal | undefined,
     onCached: (ordinal: number) => void,
+    download?: DownloadSynthesisOptions,
   ): Promise<void> {
     if (!(this.provider instanceof CachingProvider) || !this.provider.canBatchDownloads) return;
     const voices = new Map<string, string>();
@@ -818,6 +828,7 @@ export class BufferedTTSClient implements TTSClient {
       requests,
       signal ?? new AbortController().signal,
       onCached,
+      download,
     );
   }
 
@@ -848,6 +859,7 @@ export class BufferedTTSClient implements TTSClient {
     lang: string,
     text: string,
     signal?: AbortSignal,
+    download?: DownloadSynthesisOptions,
   ): Promise<boolean> {
     if (!(this.provider instanceof CachingProvider)) return false;
     const voiceId = await this.getVoiceIdFromLang(lang);
@@ -863,6 +875,8 @@ export class BufferedTTSClient implements TTSClient {
         text,
         voiceId,
         signal ?? new AbortController().signal,
+        3,
+        download,
       );
       if (!result) return false;
     } catch (err) {
@@ -877,6 +891,7 @@ export class BufferedTTSClient implements TTSClient {
       );
       return false;
     }
+    if (signal?.aborted) return false;
     await this.provider.recordMark(section, ordinal, req);
     return true;
   }
@@ -899,9 +914,9 @@ export class BufferedTTSClient implements TTSClient {
     }
   }
 
-  async clearDownloads(): Promise<void> {
+  async clearDownloads(sections?: number[]): Promise<void> {
     if (this.provider instanceof CachingProvider) {
-      await this.provider.clearDownloads();
+      await this.provider.clearDownloads(sections);
     }
   }
 

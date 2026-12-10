@@ -47,6 +47,27 @@ describe('CustomTTSServiceEditor', () => {
     expect(store.updateService).toHaveBeenCalledWith('s1', expect.objectContaining({ apiKey: '' }));
   });
 
+  it('rejects 51, saves 50, and accepts a blank offline concurrency setting', () => {
+    render(<CustomTTSServiceEditor service={service} onBack={vi.fn()} />);
+    const input = screen.getByLabelText('Offline download concurrency');
+    const save = screen.getByRole('button', { name: 'Save' });
+    fireEvent.change(input, { target: { value: '51' } });
+    expect(save).toHaveProperty('disabled', true);
+    fireEvent.change(input, { target: { value: '50' } });
+    expect(save).toHaveProperty('disabled', false);
+    fireEvent.click(save);
+    expect(store.updateService).toHaveBeenLastCalledWith(
+      's1',
+      expect.objectContaining({ offlineDownloadConcurrency: 50 }),
+    );
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.click(save);
+    expect(store.updateService).toHaveBeenLastCalledWith(
+      's1',
+      expect.objectContaining({ offlineDownloadConcurrency: undefined }),
+    );
+  });
+
   it('saves MP3 and cleared voices explicitly, so other devices change too', () => {
     render(
       <CustomTTSServiceEditor

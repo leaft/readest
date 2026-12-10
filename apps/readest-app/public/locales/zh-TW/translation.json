@@ -1,4 +1,13 @@
 {
+  "Offline download concurrency": "離線下載並行數",
+  "MiniMax subtitles could not be aligned": "MiniMax 字幕時間戳記無法對齊",
+  "Default: {{count}}": "預設 {{count}}",
+  "Enter a whole number from 1 to {{max}}.": "請輸入 1 到 {{max}} 之間的整數。",
+  "Rate limit · retry in {{seconds}} s": "限流等待 · {{seconds}} 秒後可重試",
+  "Downloading · {{count}} characters/min": "正在下載 · {{count}} 字元/分鐘",
+  "Synthesizing…": "正在合成…",
+  "Last minute: {{minutes}} min of playable audio added": "最近 1 分鐘新增了 {{minutes}} 分鐘可播放音訊",
+  "Last minute: {{seconds}} s of playable audio added": "最近 1 分鐘新增了 {{seconds}} 秒可播放音訊",
   "On hold": "擱置中",
   "Mark as On hold": "標示為擱置",
   "(detected)": "(檢測到)",

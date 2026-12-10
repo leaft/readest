@@ -36,13 +36,27 @@ export interface TTSDownloadItem {
   priority: number; // Lower = processed first ('Download all' batches win).
 }
 
+interface OutputSample {
+  timestamp: number;
+  characters: number;
+  audioMs: number;
+}
+
+interface DownloadOutput {
+  samples: OutputSample[];
+  limitedUntil?: number;
+}
+
 interface TTSDownloadState {
   items: Record<string, TTSDownloadItem>;
+  outputByBook: Record<string, DownloadOutput>;
 
   enqueue: (chapter: DownloadChapter, bookHash: string, priority?: number) => string;
   removeItem: (id: string) => void;
   setInProgress: (id: string) => void;
   updateProgress: (id: string, done: number, total: number) => void;
+  addOutput: (bookHash: string, characters: number, audioMs?: number) => void;
+  rateLimited: (bookHash: string, until: number) => void;
   setFailed: (id: string, error?: string) => void;
   // Back to pending for another run, counting the retry.
   setRetrying: (id: string) => void;
@@ -60,6 +74,7 @@ interface TTSDownloadState {
 
 export const useTTSDownloadStore = create<TTSDownloadState>((set, get) => ({
   items: {},
+  outputByBook: {},
 
   enqueue: (chapter, bookHash, priority = 10) => {
     const id = `${bookHash}:${chapter.key}`;
@@ -108,6 +123,37 @@ export const useTTSDownloadStore = create<TTSDownloadState>((set, get) => ({
       return { items: { ...state.items, [id]: { ...item, done, total } } };
     });
   },
+
+  addOutput: (bookHash, characters, audioMs = 0) =>
+    set(({ outputByBook }) => {
+      const output = outputByBook[bookHash];
+      const timestamp = Math.floor(Date.now() / 1000) * 1000;
+      const samples =
+        output?.samples.filter((sample) => sample.timestamp > timestamp - 60_000) ?? [];
+      const previous = samples.at(-1);
+      if (previous?.timestamp === timestamp) {
+        samples[samples.length - 1] = {
+          timestamp,
+          characters: previous.characters + characters,
+          audioMs: previous.audioMs + audioMs,
+        };
+      } else {
+        samples.push({ timestamp, characters, audioMs });
+      }
+      return { outputByBook: { ...outputByBook, [bookHash]: { ...output, samples } } };
+    }),
+
+  rateLimited: (bookHash, until) =>
+    set(({ outputByBook }) => {
+      const output = outputByBook[bookHash];
+      if (output?.limitedUntil && until <= output.limitedUntil + 20) return {};
+      return {
+        outputByBook: {
+          ...outputByBook,
+          [bookHash]: { samples: output?.samples ?? [], limitedUntil: until },
+        },
+      };
+    }),
 
   setFailed: (id, error) => {
     set((state) => {
@@ -165,6 +211,6 @@ export const useTTSDownloadStore = create<TTSDownloadState>((set, get) => ({
         restored[item.id] = item;
       }
     }
-    set({ items: restored });
+    set({ items: restored, outputByBook: {} });
   },
 }));

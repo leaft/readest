@@ -1236,7 +1236,7 @@ export class TTSController extends EventTarget {
         }
       },
     };
-    return new TTSDownloader(enumerator, client);
+    return new TTSDownloader(enumerator, client, client === this.ttsCustomClient);
   }
 
   getOfflineAudioStatuses() {
@@ -1275,8 +1275,8 @@ export class TTSController extends EventTarget {
     await this.#downloadClient().cancelDownloadSections(sections);
   }
 
-  async clearDownloads() {
-    await this.#downloadClient().clearDownloads();
+  async clearDownloads(sections?: number[]) {
+    await this.#downloadClient().clearDownloads(sections);
   }
 
   // Whether the active client can ever produce a timeline — it needs a real

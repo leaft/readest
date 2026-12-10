@@ -16,7 +16,13 @@ import {
   usesOpenAIRealtime,
 } from '@/services/tts/providers/openaiCompatible';
 import { OPENAI_REALTIME_MODELS } from '@/services/tts/providers/openaiRealtime';
-import { type CustomTTSService, readSynthesisLimit } from '@/types/customTTS';
+import {
+  type CustomTTSService,
+  DEFAULT_OFFLINE_DOWNLOAD_CONCURRENCY,
+  MAX_OFFLINE_DOWNLOAD_CONCURRENCY,
+  readOfflineDownloadConcurrency,
+  readSynthesisLimit,
+} from '@/types/customTTS';
 import {
   BoxedList,
   SettingLabel,
@@ -72,17 +78,26 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
   const [maxCharactersText, setMaxCharactersText] = useState(
     service?.maxSynthesisCharacters?.toString() ?? '',
   );
+  const [concurrencyText, setConcurrencyText] = useState(
+    service?.offlineDownloadConcurrency?.toString() ?? '',
+  );
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState('');
   const [voiceCount, setVoiceCount] = useState<number | null>(null);
 
   const requestsPerMinute = readSynthesisLimit(Number(rpmText));
   const maxSynthesisCharacters = readSynthesisLimit(Number(maxCharactersText));
+  const offlineDownloadConcurrency = readOfflineDownloadConcurrency(Number(concurrencyText));
+  const invalidConcurrency = !!concurrencyText && offlineDownloadConcurrency === undefined;
   const invalidLimits =
     (!!rpmText && requestsPerMinute === undefined) ||
     (!!maxCharactersText && maxSynthesisCharacters === undefined);
   const canSave =
-    !!draft.name.trim() && !!draft.baseUrl.trim() && !!draft.model.trim() && !invalidLimits;
+    !!draft.name.trim() &&
+    !!draft.baseUrl.trim() &&
+    !!draft.model.trim() &&
+    !invalidLimits &&
+    !invalidConcurrency;
   const realtime = usesOpenAIRealtime(draft);
   const miniMax = !!miniMaxSpeechEndpoint(draft);
 
@@ -107,6 +122,7 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
     model: draft.model.trim(),
     requestsPerMinute,
     maxSynthesisCharacters,
+    offlineDownloadConcurrency,
     instructions: draft.instructions?.trim() || undefined,
     // A cleared list stays '' rather than undefined, so it syncs.
     voices: draft.voices?.trim(),
@@ -283,6 +299,31 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
               {_(
                 'Setting a character limit enables MiniMax batch synthesis for offline downloads.',
               )}
+            </p>
+          )}
+        </Field>
+        <Field id='tts-offline-concurrency' label={_('Offline download concurrency')}>
+          <input
+            id='tts-offline-concurrency'
+            type='number'
+            min={1}
+            max={MAX_OFFLINE_DOWNLOAD_CONCURRENCY}
+            step={1}
+            inputMode='numeric'
+            className={inputClass}
+            placeholder={_('Default: {{count}}', { count: DEFAULT_OFFLINE_DOWNLOAD_CONCURRENCY })}
+            aria-invalid={invalidConcurrency}
+            value={concurrencyText}
+            onChange={(e) => {
+              setConcurrencyText(e.target.value);
+              update({});
+            }}
+          />
+          {invalidConcurrency && (
+            <p role='alert' className='text-error text-sm'>
+              {_('Enter a whole number from 1 to {{max}}.', {
+                max: MAX_OFFLINE_DOWNLOAD_CONCURRENCY,
+              })}
             </p>
           )}
         </Field>

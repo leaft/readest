@@ -11,6 +11,9 @@
 // produces). CacheWarmer is the client. This module owns only the ordering,
 // progress, and cancellation, so it is fully unit-testable with fakes.
 
+import { MAX_OFFLINE_DOWNLOAD_CONCURRENCY } from '@/types/customTTS';
+import type { DownloadSynthesisOptions } from './providers/types';
+
 export interface DownloadableSentence {
   // Position in the section, 1:1 with the live timeline enumeration.
   ordinal: number;
@@ -40,6 +43,7 @@ export interface CacheWarmer {
     lang: string,
     text: string,
     signal?: AbortSignal,
+    download?: DownloadSynthesisOptions,
   ): Promise<boolean>;
   // Force any newly-completed sections to compact into packs now (and push,
   // if pack sync is on) rather than waiting for the debounced timer.
@@ -51,12 +55,14 @@ export interface CacheWarmer {
   prefetchSentences?(
     sentences: { lang: string; text: string }[],
     signal?: AbortSignal,
+    download?: DownloadSynthesisOptions,
   ): Promise<boolean>;
   warmDownloadBatches?(
     section: number,
     sentences: DownloadableSentence[],
     signal: AbortSignal | undefined,
     onCached: (ordinal: number) => void,
+    download?: DownloadSynthesisOptions,
   ): Promise<void>;
   // The ordinals of this section's sentences already in the cache, with
   // their marks recorded (in a few queries for the whole section).
@@ -88,7 +94,11 @@ export class TTSDownloader {
   #enumerator: SectionEnumerator;
   #warmer: CacheWarmer;
 
-  constructor(enumerator: SectionEnumerator, warmer: CacheWarmer) {
+  constructor(
+    enumerator: SectionEnumerator,
+    warmer: CacheWarmer,
+    readonly parallelChapters = false,
+  ) {
     this.#enumerator = enumerator;
     this.#warmer = warmer;
   }
@@ -104,6 +114,7 @@ export class TTSDownloader {
     sectionIndexes: number[],
     onProgress?: (progress: SectionDownloadProgress) => void,
     signal?: AbortSignal,
+    download?: DownloadSynthesisOptions,
   ): Promise<DownloadResult> {
     const completed: number[] = [];
     const skipped: number[] = [];
@@ -137,7 +148,14 @@ export class TTSDownloader {
         onProgress?.({ sectionIndex, total: sentences.length, done, synthesized });
       if (done > 0) report();
       const warm = async (s: DownloadableSentence) => {
-        const ok = await this.#warmer.warmSentence(sectionIndex, s.ordinal, s.lang, s.text, signal);
+        const ok = await this.#warmer.warmSentence(
+          sectionIndex,
+          s.ordinal,
+          s.lang,
+          s.text,
+          signal,
+          ...(download ? [download] : []),
+        );
         if (ok) {
           done++;
           synthesized++;
@@ -147,16 +165,23 @@ export class TTSDownloader {
       };
 
       const remaining = new Set(missing.map(({ ordinal }) => ordinal));
-      await this.#warmer.warmDownloadBatches?.(sectionIndex, missing, signal, (ordinal) => {
-        if (!remaining.delete(ordinal)) return;
-        done++;
-        synthesized++;
-        report();
-      });
+      await this.#warmer.warmDownloadBatches?.(
+        sectionIndex,
+        missing,
+        signal,
+        (ordinal) => {
+          if (!remaining.delete(ordinal)) return;
+          done++;
+          synthesized++;
+          report();
+        },
+        ...(download ? [download] : []),
+      );
       const pending = missing.filter(({ ordinal }) => remaining.has(ordinal));
       const windowed = await this.#warmer.prefetchSentences?.(
         pending.map(({ lang, text }) => ({ lang, text })),
         signal,
+        ...(download ? [download] : []),
       );
 
       let failed = false;
@@ -164,7 +189,14 @@ export class TTSDownloader {
       const workers = windowed
         ? pending.map(warm)
         : Array.from(
-            { length: Math.min(pending.length, SENTENCE_DOWNLOAD_CONCURRENCY) },
+            {
+              length: Math.min(
+                pending.length,
+                this.parallelChapters
+                  ? MAX_OFFLINE_DOWNLOAD_CONCURRENCY
+                  : SENTENCE_DOWNLOAD_CONCURRENCY,
+              ),
+            },
             async () => {
               while (!signal?.aborted && next < pending.length) {
                 const sentence = pending[next++]!;

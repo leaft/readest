@@ -2,8 +2,12 @@ import React, { useEffect, useRef } from 'react';
 import clsx from 'clsx';
 import { MdGraphicEq } from 'react-icons/md';
 import { useTranslation } from '@/hooks/useTranslation';
+import TTSDownloadSpeed from '@/components/TTSDownloadSpeed';
 import { formatBytes } from '@/utils/book';
-import { DAILY_QUOTA_EXCEEDED } from '@/services/tts/providers/types';
+import {
+  DAILY_QUOTA_EXCEEDED,
+  MINIMAX_SUBTITLE_ALIGNMENT_FAILED,
+} from '@/services/tts/providers/types';
 import DownloadBadge from './DownloadBadge';
 import type { UseTTSDownloadsResult } from '@/app/reader/hooks/useTTSDownloads';
 
@@ -97,6 +101,11 @@ const TTSChaptersView: React.FC<TTSChaptersViewProps> = ({
         </div>
       </div>
 
+      {items[0] && (
+        <div className='px-2 pb-2'>
+          <TTSDownloadSpeed bookHash={items[0].bookHash} />
+        </div>
+      )}
       <div className='flex w-full flex-col'>
         {chapters.map((chapter) => {
           const status = statusOf(chapter);
@@ -116,7 +125,9 @@ const TTSChaptersView: React.FC<TTSChaptersViewProps> = ({
                 : item?.status === 'failed'
                   ? item.error === DAILY_QUOTA_EXCEEDED
                     ? _('Quota Exceeded')
-                    : _('Download failed')
+                    : item.error === MINIMAX_SUBTITLE_ALIGNMENT_FAILED
+                      ? _('MiniMax subtitles could not be aligned')
+                      : _('Download failed')
                   : status === 'complete'
                     ? _('Downloaded')
                     : status === 'partial'

@@ -16,6 +16,7 @@ const service: CustomTTSService = {
   model: 'kokoro',
   requestsPerMinute: 60,
   maxSynthesisCharacters: 1200,
+  offlineDownloadConcurrency: 3,
   instructions: 'Calm.',
   responseFormat: 'none',
   voices: 'Kore, Puck',
@@ -65,12 +66,27 @@ describe('customTTSAdapter', () => {
     expect(unpacked!.apiKey).toBe('');
   });
 
+  test('syncs offline concurrency up to 50 and clears invalid or omitted values', () => {
+    const packed = customTTSAdapter.pack({ ...service, offlineDownloadConcurrency: 50 });
+    expect(packed['offlineDownloadConcurrency']).toBe(50);
+    expect(customTTSAdapter.unpack(packed).offlineDownloadConcurrency).toBe(50);
+    expect(
+      customTTSAdapter.unpack({ ...packed, offlineDownloadConcurrency: 51 }),
+    ).not.toHaveProperty('offlineDownloadConcurrency');
+    expect(
+      customTTSAdapter.pack({ ...service, offlineDownloadConcurrency: undefined })[
+        'offlineDownloadConcurrency'
+      ],
+    ).toBeNull();
+  });
+
   test.each([
     'instructions',
     'responseFormat',
     'voices',
     'requestsPerMinute',
     'maxSynthesisCharacters',
+    'offlineDownloadConcurrency',
     'disabled',
   ] as const)('clearing %s reaches other devices', (key) => {
     const before = customTTSAdapter.pack(service);
