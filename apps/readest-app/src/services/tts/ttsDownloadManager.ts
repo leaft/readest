@@ -54,7 +54,9 @@ export class TTSDownloadManager {
   #runningChapters = new Map<string, TTSDownloadItem>();
   #orders = new Map<string, number>();
   #nextOrder = 0;
-  #blockedBooks = new Set<string>();
+  // Two chapters can fail before either attempt has released its slot.
+  // Skipping one leaves the other pause in place; an explicit retry resets it.
+  #blockedBooks = new Map<string, Set<string>>();
   #clearing = new Map<string, Map<number, number>>();
   #loaded = false;
 
@@ -134,9 +136,7 @@ export class TTSDownloadManager {
     // attempt inert, even if the same deterministic row ID is queued again.
     this.#activeDownloads.delete(id);
     if (active) void this.#cancelActive(active);
-    this.#clearRetryWait(id);
-    this.#orders.delete(id);
-    useTTSDownloadStore.getState().removeItem(id);
+    this.#removeQueuedItem(id);
     this.persist();
     void this.processQueue();
   }
@@ -193,9 +193,7 @@ export class TTSDownloadManager {
       if (sections && !sections.some((s) => s >= item.startSection && s < item.endSection)) {
         continue;
       }
-      this.#clearRetryWait(item.id);
-      this.#orders.delete(item.id);
-      store.removeItem(item.id);
+      this.#removeQueuedItem(item.id);
     }
     this.persist();
     // Storage clearing and book deletion must wait for the ignored in-flight
@@ -407,7 +405,11 @@ export class TTSDownloadManager {
         if (this.#activeDownloads.get(item.id) !== active) return true;
         this.#activeDownloads.delete(item.id);
         if (downloader.parallelChapters) {
-          if (err instanceof SpeechSynthesisFatalError) this.#blockedBooks.add(item.bookHash);
+          if (err instanceof SpeechSynthesisFatalError) {
+            const blockers = this.#blockedBooks.get(item.bookHash) ?? new Set<string>();
+            blockers.add(item.id);
+            this.#blockedBooks.set(item.bookHash, blockers);
+          }
           this.#fail(item.id, err instanceof Error ? err.message : String(err), false);
         } else {
           this.#failWith(item.id, err);
@@ -453,6 +455,18 @@ export class TTSDownloadManager {
   #clearRetryWait(id: string): void {
     clearTimeout(this.#retryWaits.get(id));
     this.#retryWaits.delete(id);
+  }
+
+  #removeQueuedItem(id: string): void {
+    const store = useTTSDownloadStore.getState();
+    const item = store.items[id];
+    if (item) {
+      const blockers = this.#blockedBooks.get(item.bookHash);
+      if (blockers?.delete(id) && !blockers.size) this.#blockedBooks.delete(item.bookHash);
+    }
+    this.#clearRetryWait(id);
+    this.#orders.delete(id);
+    store.removeItem(id);
   }
 
   #cancelActive(active: ActiveDownload): Promise<void> {

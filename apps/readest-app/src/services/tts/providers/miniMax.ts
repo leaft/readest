@@ -94,6 +94,8 @@ export const decodeMiniMaxSpeech = async (
 interface Subtitle {
   text?: unknown;
   word?: unknown;
+  word_begin?: unknown;
+  word_end?: unknown;
   time_begin?: unknown;
   time_end?: unknown;
   timestamped_words?: unknown;
@@ -104,25 +106,76 @@ const spokenText = (text: unknown): string =>
     ? text
         .normalize('NFKC')
         .toLowerCase()
-        .replace(/[\s\p{P}]/gu, '')
+        .replace(/[\s\p{P}\p{Cf}]/gu, '')
     : '';
 
-const matchSentences = (rows: Subtitle[], sentences: string[]) => {
+const withoutEmoji = (text: unknown): string =>
+  spokenText(text).replace(
+    /\p{Extended_Pictographic}|\p{Emoji_Modifier}|\p{Regional_Indicator}|\uFE0E|\uFE0F/gu,
+    '',
+  );
+
+interface TimedWord {
+  text: string;
+  start: unknown;
+  end: unknown;
+}
+
+const subtitleWords = (row: Subtitle): Subtitle[] =>
+  Array.isArray(row.timestamped_words)
+    ? row.timestamped_words.filter((word): word is Subtitle => !!word && typeof word === 'object')
+    : [];
+
+const collectWordSpans = (words: Subtitle[], normalize: typeof spokenText): TimedWord[] => {
+  const spans: TimedWord[] = [];
+  let previous: Subtitle | undefined;
+  for (const word of words) {
+    const text = normalize(word.word);
+    if (!text) {
+      previous = undefined;
+      continue;
+    }
+    const last = spans.at(-1);
+    // MiniMax emits one time span per pronounced piece of a date or number.
+    // Those pieces repeat the same original word and source offsets.
+    if (
+      last?.text === text &&
+      previous &&
+      typeof word.word_begin === 'number' &&
+      typeof word.word_end === 'number' &&
+      Number.isInteger(word.word_begin) &&
+      Number.isInteger(word.word_end) &&
+      word.word_end > word.word_begin &&
+      word.word_begin === previous.word_begin &&
+      word.word_end === previous.word_end &&
+      typeof last.end === 'number' &&
+      typeof word.time_begin === 'number' &&
+      typeof word.time_end === 'number' &&
+      word.time_begin >= last.end &&
+      word.time_end > word.time_begin
+    ) {
+      last.end = word.time_end;
+    } else {
+      spans.push({ text, start: word.time_begin, end: word.time_end });
+    }
+    previous = word;
+  }
+  return spans;
+};
+
+const alignSentences = (rows: Subtitle[], sentences: string[], normalize: typeof spokenText) => {
   const tokens = rows.flatMap((row) => {
     if (!row || typeof row !== 'object') return [];
-    const words = (Array.isArray(row.timestamped_words) ? row.timestamped_words : []) as Subtitle[];
-    const sameText =
-      words.length && words.map((word) => spokenText(word?.word)).join('') === spokenText(row.text);
-    return (sameText ? words : [row]).flatMap((token) => {
-      const text = spokenText(token.word ?? token.text);
-      return text ? [{ text, start: token.time_begin, end: token.time_end }] : [];
-    });
+    const words = collectWordSpans(subtitleWords(row), normalize);
+    const text = normalize(row.text);
+    if (words.length && words.map((word) => word.text).join('') === text) return words;
+    return text ? [{ text, start: row.time_begin, end: row.time_end }] : [];
   });
   const cuts: number[] = [];
   let tokenIndex = 0;
   let lastEnd = 0;
   for (const [index, sentence] of sentences.entries()) {
-    const expected = spokenText(sentence);
+    const expected = normalize(sentence);
     if (!expected) return null;
     let matched = '';
     while (matched.length < expected.length) {
@@ -144,6 +197,18 @@ const matchSentences = (rows: Subtitle[], sentences: string[]) => {
     }
   }
   return tokenIndex === tokens.length ? { cuts, end: lastEnd } : null;
+};
+
+const matchSentences = (rows: Subtitle[], sentences: string[]) => {
+  const exact = alignSentences(rows, sentences, spokenText);
+  if (exact || !sentences.some((text) => spokenText(text) !== withoutEmoji(text))) return exact;
+  // Some unspoken emoji survive in the display subtitle but have no word
+  // timestamps. Keep emoji that MiniMax actually gave a spoken span.
+  const hasTimedEmoji = rows.some(
+    (row) =>
+      row && subtitleWords(row).some((word) => spokenText(word.word) !== withoutEmoji(word.word)),
+  );
+  return hasTimedEmoji ? null : alignSentences(rows, sentences, withoutEmoji);
 };
 
 export const getMiniMaxSpeechCuts = async (

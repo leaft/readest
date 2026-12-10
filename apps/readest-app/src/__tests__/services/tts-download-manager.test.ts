@@ -5,7 +5,10 @@ import { TTSDownloadManager } from '@/services/tts/ttsDownloadManager';
 import type { TTSController } from '@/services/tts/TTSController';
 import type { DownloadChapter } from '@/services/tts/downloadChapters';
 import type { SectionDownloadProgress } from '@/services/tts/TTSDownloader';
-import { SpeechSynthesisFatalError } from '@/services/tts/providers/types';
+import {
+  MINIMAX_SUBTITLE_ALIGNMENT_FAILED,
+  SpeechSynthesisFatalError,
+} from '@/services/tts/providers/types';
 
 const QUEUE_KEY = 'readest_tts_download_queue';
 
@@ -224,6 +227,42 @@ describe('TTSDownloadManager', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  test('skipping both concurrent subtitle failures lets the queued chapters start', async () => {
+    const { downloader, controller, packed } = makeController(true);
+    downloader.download.mockImplementation(async (sections: number[]) => {
+      const [section] = sections;
+      if (section === 3133 || section === 3135) {
+        throw new SpeechSynthesisFatalError(MINIMAX_SUBTITLE_ALIGNMENT_FAILED);
+      }
+      for (const index of sections) packed.add(index);
+      return { completed: sections, skipped: [], synthesized: 0 };
+    });
+    const manager = new TTSDownloadManager();
+    manager.queueAll(
+      'book',
+      [3133, 3135, 3136, 3137].map((section) => chapter(String(section), section, section + 1)),
+    );
+    manager.attachController('book', () => controller);
+    const item = (section: number) =>
+      useTTSDownloadStore.getState().itemForChapter('book', String(section));
+    await vi.waitFor(() => {
+      expect(item(3133)?.error).toBe(MINIMAX_SUBTITLE_ALIGNMENT_FAILED);
+      expect(item(3135)?.error).toBe(MINIMAX_SUBTITLE_ALIGNMENT_FAILED);
+    });
+    manager.cancelItem('book:3133');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(downloader.download).toHaveBeenCalledTimes(2);
+    expect(item(3136)?.status).toBe('pending');
+    manager.cancelItem('book:3135');
+    await vi.waitFor(() => expect(packed).toEqual(new Set([3136, 3137])));
+    expect(downloader.download.mock.calls.map(([sections]) => sections)).toEqual([
+      [3133],
+      [3135],
+      [3136],
+      [3137],
+    ]);
   });
 
   test('retries a failed chapter 5 times, waiting longer each time, then shows it failed', async () => {

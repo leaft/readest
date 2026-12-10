@@ -33,7 +33,10 @@ const service = {
 const batchWav =
   '524946463000000057415645666d74201000000001000100e8030000d007000002001000646174610c000000110022003300440055006600';
 
-const setup = async (source = sentences) => {
+const setup = async (
+  source = sentences,
+  maxSynthesisCharacters = service.maxSynthesisCharacters,
+) => {
   const entries = new Map<string, TTSCacheEntry>();
   const store = {
     get: async (key: string) => entries.get(key) ?? null,
@@ -46,7 +49,7 @@ const setup = async (source = sentences) => {
   };
   const provider = new CachingProvider(
     new OpenAICompatibleSpeechProvider(
-      () => [service],
+      () => [{ ...service, maxSynthesisCharacters }],
       async () => true,
     ),
     store,
@@ -139,6 +142,61 @@ test('downloads nearby sentences in a single billed request and reuses each orig
   ]);
 });
 
+test('aligns a spoken number with repeated source offsets and a silent emoji', async () => {
+  const passages = ['12号。', '🌙 夜。'];
+  const source = passages.map((text, ordinal) => ({
+    text,
+    ordinal,
+    lang: 'zh-CN',
+    label: `0:${ordinal}`,
+  }));
+  const { downloader, provider } = await setup(source, 20);
+  fetchMock.mockReset().mockImplementation(async (url: string, init?: RequestInit) => {
+    if (url.endsWith('timings.json')) {
+      return Response.json([
+        {
+          text: '12号。🌙 夜。',
+          time_begin: 0,
+          time_end: 6,
+          timestamped_words: [
+            {
+              word: '12',
+              word_begin: 0,
+              word_end: 2,
+              pronounce_word: '十',
+              time_begin: 0,
+              time_end: 0.5,
+            },
+            {
+              word: '12',
+              word_begin: 0,
+              word_end: 2,
+              pronounce_word: '二',
+              time_begin: 0.5,
+              time_end: 1,
+            },
+            { word: '号', word_begin: 2, word_end: 3, time_begin: 1, time_end: 2 },
+            { word: '夜', word_begin: 8, word_end: 9, time_begin: 4, time_end: 6 },
+          ],
+        },
+      ]);
+    }
+    return Response.json({
+      data: JSON.parse(String(init?.body)).subtitle_enable
+        ? { audio: batchWav, subtitle_file: 'https://cdn.example.test/timings.json' }
+        : { audio: 'aabb' },
+    });
+  });
+
+  expect(await downloader.download([0])).toMatchObject({ completed: [0], synthesized: 2 });
+  const result = await provider.synthesize(
+    { text: passages[1]!, lang: 'zh-CN', voice: 'native:narrator', pitch: 1 },
+    new AbortController().signal,
+  );
+  expect([...new Uint8Array(result.audio).slice(44)]).toEqual([68, 0, 85, 0, 102, 0]);
+  expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+});
+
 test('falls back to individual synthesis when the returned timestamps do not match the book', async () => {
   const { downloader, provider } = await setup();
   fetchMock.mockReset().mockImplementation(async (url: string, init?: RequestInit) => {
@@ -167,6 +225,42 @@ test('falls back to individual synthesis when the returned timestamps do not mat
   );
   expect([...new Uint8Array(result.audio)]).toEqual([0xaa, 0xbb]);
   expect(fetchMock).toHaveBeenCalledTimes(5);
+});
+
+test('keeps a timed emoji in its own sentence when cutting the combined audio', async () => {
+  const passages = ['夜。', '🌙 风。'];
+  const source = passages.map((text, ordinal) => ({
+    text,
+    ordinal,
+    lang: 'zh-CN',
+    label: `0:${ordinal}`,
+  }));
+  const { downloader, provider } = await setup(source, 20);
+  fetchMock.mockReset().mockImplementation(async (url: string) =>
+    url.endsWith('timings.json')
+      ? Response.json([
+          {
+            text: '夜。🌙 风。',
+            time_begin: 0,
+            time_end: 6,
+            timestamped_words: [
+              { word: '夜', time_begin: 0, time_end: 1 },
+              { word: '🌙', time_begin: 2, time_end: 3 },
+              { word: '风', time_begin: 4, time_end: 6 },
+            ],
+          },
+        ])
+      : Response.json({
+          data: { audio: batchWav, subtitle_file: 'https://cdn.example.test/timings.json' },
+        }),
+  );
+  expect((await downloader.download([0])).completed).toEqual([0]);
+  const result = await provider.synthesize(
+    { text: passages[1]!, lang: 'zh-CN', voice: 'native:narrator', pitch: 1 },
+    new AbortController().signal,
+  );
+  expect([...new Uint8Array(result.audio).slice(44)]).toEqual([51, 0, 68, 0, 85, 0, 102, 0]);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
 test('leaves previously cached audio in place and does not batch across its sentence', async () => {
