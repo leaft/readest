@@ -1,3 +1,4 @@
+import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import type { CustomTTSService } from '@/types/customTTS';
 import { SpeechSynthesisFatalError, SpeechSynthesisPermanentError } from './types';
 
@@ -38,7 +39,7 @@ export const miniMaxSpeechBody = (service: CustomTTSService, text: string, voice
 });
 
 interface MiniMaxSpeechResponse {
-  data?: { audio?: unknown; status?: number };
+  data?: { audio?: unknown; status?: number; subtitle_file?: unknown };
   base_resp?: { status_code?: number; status_msg?: string };
 }
 
@@ -47,10 +48,10 @@ interface MiniMaxSpeechResponse {
 const fatalCodes = new Set([1004, 1008, 20132, 2022, 2042, 2043, 2049, 2053, 2054, 2056]);
 const permanentCodes = new Set([1026, 1027, 1042, 2013, 2014]);
 
-export const decodeMiniMaxAudio = async (
+export const decodeMiniMaxSpeech = async (
   response: Response,
   apiKey?: string,
-): Promise<ArrayBuffer> => {
+): Promise<{ audio: ArrayBuffer; subtitleUrl?: string }> => {
   const body = (await response.json()) as MiniMaxSpeechResponse | null;
   const code = body?.base_resp?.status_code;
   if (code !== undefined && code !== 0) {
@@ -75,5 +76,85 @@ export const decodeMiniMaxAudio = async (
   for (let i = 0; i < audio.length; i++) {
     audio[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
-  return audio.buffer;
+  const subtitleUrl = body?.data?.subtitle_file;
+  return { audio: audio.buffer, ...(typeof subtitleUrl === 'string' && { subtitleUrl }) };
+};
+
+interface Subtitle {
+  text?: unknown;
+  word?: unknown;
+  time_begin?: unknown;
+  time_end?: unknown;
+  timestamped_words?: unknown;
+}
+
+const spokenText = (text: unknown): string =>
+  typeof text === 'string'
+    ? text
+        .normalize('NFKC')
+        .toLowerCase()
+        .replace(/[\s\p{P}]/gu, '')
+    : '';
+
+const matchSentences = (rows: Subtitle[], sentences: string[]) => {
+  const tokens = rows.flatMap((row) => {
+    if (!row || typeof row !== 'object') return [];
+    const words = (Array.isArray(row.timestamped_words) ? row.timestamped_words : []) as Subtitle[];
+    const sameText =
+      words.length && words.map((word) => spokenText(word?.word)).join('') === spokenText(row.text);
+    return (sameText ? words : [row]).flatMap((token) => {
+      const text = spokenText(token.word ?? token.text);
+      return text ? [{ text, start: token.time_begin, end: token.time_end }] : [];
+    });
+  });
+  const cuts: number[] = [];
+  let tokenIndex = 0;
+  let lastEnd = 0;
+  for (const [index, sentence] of sentences.entries()) {
+    const expected = spokenText(sentence);
+    if (!expected) return null;
+    let matched = '';
+    while (matched.length < expected.length) {
+      const token = tokens[tokenIndex++];
+      if (
+        !token ||
+        typeof token.start !== 'number' ||
+        typeof token.end !== 'number' ||
+        !Number.isFinite(token.start) ||
+        !Number.isFinite(token.end) ||
+        token.start < lastEnd ||
+        token.end <= token.start
+      )
+        return null;
+      if (!matched && index > 0) cuts.push((lastEnd + token.start) / 2);
+      lastEnd = token.end;
+      matched += token.text;
+      if (!expected.startsWith(matched)) return null;
+    }
+  }
+  return tokenIndex === tokens.length ? { cuts, end: lastEnd } : null;
+};
+
+export const getMiniMaxSpeechCuts = async (
+  subtitleUrl: string,
+  sentences: string[],
+  signal: AbortSignal,
+): Promise<{ cuts: number[]; end: number } | null> => {
+  const url = new URL(subtitleUrl);
+  if (url.protocol !== 'https:' || url.username || url.password) return null;
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener('abort', abort, { once: true });
+  const timeout = setTimeout(abort, 10_000);
+  try {
+    // The signed URL may be on a separate CDN. Never forward the API key.
+    const response = await getAIFetch()(url.href, { signal: controller.signal });
+    if (!response.ok) return null;
+    const rows: unknown = await response.json();
+    return Array.isArray(rows) ? matchSentences(rows, sentences) : null;
+  } finally {
+    clearTimeout(timeout);
+    signal.removeEventListener('abort', abort);
+  }
 };

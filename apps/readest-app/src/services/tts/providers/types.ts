@@ -29,6 +29,17 @@ export interface SpeechSynthesisResult {
   // decodeAudioData detaches its input).
   audio: ArrayBuffer;
   boundaries: TTSWordBoundary[];
+  durationMs?: number;
+}
+
+export interface SpeechDownloadSentence {
+  ordinal: number;
+  req: SpeechSynthesisRequest;
+}
+
+export interface SpeechDownloadClip {
+  ordinal: number;
+  result: SpeechSynthesisResult;
 }
 
 // A failure that is permanent for the given sentence (retrying the same
@@ -120,6 +131,13 @@ export interface SpeechProvider {
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): void;
+  // Opt-in for download providers with reliable sentence boundaries. Omitted
+  // ordinals are synthesized through the normal single-sentence path.
+  readonly canBatchDownloads?: boolean;
+  synthesizeDownloadBatches?(
+    sentences: SpeechDownloadSentence[],
+    signal: AbortSignal,
+  ): AsyncIterable<SpeechDownloadClip>;
   // The cache already has this sentence (e.g. a synced pack arrived): a
   // prefetching provider settles it and stops synthesizing it.
   fulfill?(req: SpeechSynthesisRequest, result: SpeechSynthesisResult): void;

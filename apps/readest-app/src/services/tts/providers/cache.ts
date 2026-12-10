@@ -13,6 +13,7 @@ import type { TTSVoice } from '../types';
 import type {
   PrefetchOptions,
   SpeechProvider,
+  SpeechDownloadSentence,
   SpeechSynthesisRequest,
   SpeechSynthesisResult,
   TTSLane,
@@ -321,6 +322,48 @@ export class CachingProvider implements SpeechProvider {
   #served(req: SpeechSynthesisRequest, cached: SpeechSynthesisResult): SpeechSynthesisResult {
     this.#inner.fulfill?.(req, { audio: cached.audio.slice(0), boundaries: cached.boundaries });
     return { audio: cached.audio.slice(0), boundaries: cached.boundaries };
+  }
+
+  get canBatchDownloads(): boolean {
+    return (
+      this.#inner.canBatchDownloads !== false &&
+      this.#inner.synthesizeDownloadBatches !== undefined &&
+      this.#inner.cacheable !== false
+    );
+  }
+
+  async warmDownloadBatches(
+    section: number,
+    sentences: SpeechDownloadSentence[],
+    signal: AbortSignal,
+    onCached: (ordinal: number) => void,
+  ): Promise<void> {
+    if (!this.canBatchDownloads) return;
+    const requests = new Map(
+      sentences.map(({ ordinal, req }) => [ordinal, { req, key: this.#key(req) }]),
+    );
+    for await (const { ordinal, result } of this.#inner.synthesizeDownloadBatches!(
+      sentences,
+      signal,
+    )) {
+      if (signal.aborted) return;
+      const item = requests.get(ordinal);
+      if (!item || item.key !== this.#key(item.req)) continue;
+      try {
+        await this.#store.put(item.key, result, {
+          provider: this.#inner.id,
+          voice: item.req.voice,
+        });
+        if (signal.aborted) return;
+        if (this.#store.cachedKeys && !(await this.#store.cachedKeys([item.key])).has(item.key))
+          continue;
+        await this.#store.recordMarkKey?.(section, ordinal, item.key);
+        this.#remember(item.key, result);
+        onCached(ordinal);
+      } catch (err) {
+        console.warn('TTS batch cache write failed; retrying this sentence individually', err);
+      }
+    }
   }
 
   // A download's sentences already stored, with their marks recorded, for a

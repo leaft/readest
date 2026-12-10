@@ -16,7 +16,7 @@ import {
   usesOpenAIRealtime,
 } from '@/services/tts/providers/openaiCompatible';
 import { OPENAI_REALTIME_MODELS } from '@/services/tts/providers/openaiRealtime';
-import type { CustomTTSService } from '@/types/customTTS';
+import { type CustomTTSService, readSynthesisLimit } from '@/types/customTTS';
 import {
   BoxedList,
   SettingLabel,
@@ -68,11 +68,21 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
   const [draft, setDraft] = useState<Draft>(
     service ?? { name: '', baseUrl: BASE_URL_PRESETS[0]!, model: MODEL_PRESETS[0]! },
   );
+  const [rpmText, setRpmText] = useState(service?.requestsPerMinute?.toString() ?? '');
+  const [maxCharactersText, setMaxCharactersText] = useState(
+    service?.maxSynthesisCharacters?.toString() ?? '',
+  );
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState('');
   const [voiceCount, setVoiceCount] = useState<number | null>(null);
 
-  const canSave = !!draft.name.trim() && !!draft.baseUrl.trim() && !!draft.model.trim();
+  const requestsPerMinute = readSynthesisLimit(Number(rpmText));
+  const maxSynthesisCharacters = readSynthesisLimit(Number(maxCharactersText));
+  const invalidLimits =
+    (!!rpmText && requestsPerMinute === undefined) ||
+    (!!maxCharactersText && maxSynthesisCharacters === undefined);
+  const canSave =
+    !!draft.name.trim() && !!draft.baseUrl.trim() && !!draft.model.trim() && !invalidLimits;
   const realtime = usesOpenAIRealtime(draft);
   const miniMax = !!miniMaxSpeechEndpoint(draft);
 
@@ -95,6 +105,8 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
     name: draft.name.trim(),
     baseUrl: draft.baseUrl.trim(),
     model: draft.model.trim(),
+    requestsPerMinute,
+    maxSynthesisCharacters,
     instructions: draft.instructions?.trim() || undefined,
     // A cleared list stays '' rather than undefined, so it syncs.
     voices: draft.voices?.trim(),
@@ -106,7 +118,12 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
     setTesting(true);
     setError('');
     setVoiceCount(null);
-    const test: CustomTTSService = { ...cleaned(), id: 'test', addedAt: 0, updatedAt: 0 };
+    const test: CustomTTSService = {
+      ...cleaned(),
+      id: service?.id ?? 'test',
+      addedAt: 0,
+      updatedAt: 0,
+    };
     try {
       const provider = new OpenAICompatibleSpeechProvider(
         () => [test],
@@ -228,6 +245,52 @@ const CustomTTSServiceEditor: React.FC<CustomTTSServiceEditorProps> = ({ service
             ))}
           </datalist>
         </Field>
+        <Field id='tts-rpm' label={_('Synthesis requests per minute')}>
+          <input
+            id='tts-rpm'
+            type='number'
+            min={1}
+            step={1}
+            inputMode='numeric'
+            className={inputClass}
+            placeholder={_('Leave blank for no limit')}
+            aria-invalid={!!rpmText && requestsPerMinute === undefined}
+            value={rpmText}
+            onChange={(e) => {
+              setRpmText(e.target.value);
+              update({});
+            }}
+          />
+        </Field>
+        <Field id='tts-max-characters' label={_('Maximum characters per synthesis request')}>
+          <input
+            id='tts-max-characters'
+            type='number'
+            min={1}
+            step={1}
+            inputMode='numeric'
+            className={inputClass}
+            placeholder={_('Leave blank for no limit')}
+            aria-invalid={!!maxCharactersText && maxSynthesisCharacters === undefined}
+            value={maxCharactersText}
+            onChange={(e) => {
+              setMaxCharactersText(e.target.value);
+              update({});
+            }}
+          />
+          {miniMax && (
+            <p className='text-base-content/70 text-xs'>
+              {_(
+                'Setting a character limit enables MiniMax batch synthesis for offline downloads.',
+              )}
+            </p>
+          )}
+        </Field>
+        {invalidLimits && (
+          <p role='alert' className='text-error text-sm'>
+            {_('Synthesis limits must be positive whole numbers.')}
+          </p>
+        )}
         <Field id='tts-voices' label={_('Voices')}>
           <input
             id='tts-voices'

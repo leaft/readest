@@ -794,6 +794,33 @@ export class BufferedTTSClient implements TTSClient {
     return true;
   }
 
+  async warmDownloadBatches(
+    section: number,
+    sentences: { ordinal: number; lang: string; text: string }[],
+    signal: AbortSignal | undefined,
+    onCached: (ordinal: number) => void,
+  ): Promise<void> {
+    if (!(this.provider instanceof CachingProvider) || !this.provider.canBatchDownloads) return;
+    const voices = new Map<string, string>();
+    const requests = [];
+    const pitch = this.#pitch;
+    for (const { ordinal, lang, text } of sentences) {
+      if (signal?.aborted) return;
+      let voice = voices.get(lang);
+      if (voice === undefined) {
+        voice = await this.getVoiceIdFromLang(lang);
+        voices.set(lang, voice);
+      }
+      requests.push({ ordinal, req: { lang, text, voice, pitch } });
+    }
+    await this.provider.warmDownloadBatches(
+      section,
+      requests,
+      signal ?? new AbortController().signal,
+      onCached,
+    );
+  }
+
   // The ordinals of a section's sentences already stored, with their marks
   // recorded, keyed exactly as warmSentence keys them (a whole section in a
   // few queries).

@@ -68,6 +68,76 @@ describe('OpenAICompatibleSpeechProvider', () => {
     );
   });
 
+  it('paces synthesis requests for the same configured model and cancels waiting requests', async () => {
+    vi.useFakeTimers();
+    try {
+      services = [service({ id: 'rpm-test', requestsPerMinute: 120 })];
+      fetchMock.mockImplementation(async () => audioResponse());
+
+      const signal = new AbortController().signal;
+      const otherReader = new OpenAICompatibleSpeechProvider(
+        () => services,
+        async () => true,
+      );
+      const first = provider.synthesize(req('rpm-test:alloy', 'First.'), signal);
+      const canceled = new AbortController();
+      const second = expect(
+        otherReader.synthesize(req('rpm-test:alloy', 'Canceled.'), canceled.signal),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      const third = otherReader.synthesize(req('rpm-test:alloy', 'Third.'), signal);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      canceled.abort();
+      await second;
+      await vi.advanceTimersByTimeAsync(499);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await Promise.all([first, third]);
+      expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).input)).toEqual([
+        'First.',
+        'Third.',
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('splits an overlong sentence at Unicode character boundaries and rejoins its audio', async () => {
+    services = [service({ maxSynthesisCharacters: 4, responseFormat: 'wav' })];
+    fetchMock
+      .mockResolvedValueOnce(
+        wavResponse(
+          wav([
+            ['fmt ', PCM_FMT],
+            ['data', [1, 2]],
+          ]),
+        ),
+      )
+      .mockResolvedValueOnce(
+        wavResponse(
+          wav([
+            ['fmt ', PCM_FMT],
+            ['data', [3, 4, 5, 6]],
+          ]),
+        ),
+      );
+
+    const result = await provider.synthesize(
+      req('s1:alloy', '甲乙😀丁戊己'),
+      new AbortController().signal,
+    );
+    expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).input)).toEqual([
+      '甲乙😀丁',
+      '戊己',
+    ]);
+    expect(new Uint8Array(result.audio)).toEqual(
+      wav([
+        ['fmt ', PCM_FMT],
+        ['data', [1, 2, 3, 4, 5, 6]],
+      ]),
+    );
+  });
+
   it('plays a legacy MiniMax route from disk after changing to the preset URL', async () => {
     services = [service({ baseUrl: 'https://api.minimax.cn/v1', model: 'speech-2.8-turbo' })];
     const request = req('s1:male-qn-qingse');

@@ -7,10 +7,13 @@
 // timings, so highlighting stays at sentence granularity.
 
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
-import type { CustomTTSService } from '@/types/customTTS';
+import { waitForSpeechSlot } from './speechRateLimit';
+import { type CustomTTSService, readSynthesisLimit } from '@/types/customTTS';
+import { joinSpeechAudio, splitPcmWav } from './speechPcm';
 import { MULTILINGUAL_LANG, type TTSVoice, type TTSVoicesGroup } from '../types';
 import {
-  decodeMiniMaxAudio,
+  decodeMiniMaxSpeech,
+  getMiniMaxSpeechCuts,
   MINIMAX_TTS_VOICES,
   miniMaxSpeechBody,
   miniMaxSpeechEndpoint,
@@ -23,6 +26,8 @@ import {
 } from './openaiRealtime';
 import {
   type SpeechProvider,
+  type SpeechDownloadSentence,
+  type SpeechDownloadClip,
   SpeechSynthesisFatalError,
   SpeechSynthesisPermanentError,
   type SpeechSynthesisRequest,
@@ -237,6 +242,28 @@ const unwrapNestedWav = (audio: ArrayBuffer): ArrayBuffer => {
   return audio;
 };
 
+const maxSpeechCharacters = (service: CustomTTSService): number | undefined => {
+  const limit = readSynthesisLimit(service.maxSynthesisCharacters);
+  return limit && miniMaxSpeechEndpoint(service) ? Math.min(limit, 9999) : limit;
+};
+
+const splitSpeechText = (text: string, limit: number): string[] => {
+  const characters = Array.from(text);
+  const parts: string[] = [];
+  for (let start = 0; start < characters.length; ) {
+    let end = Math.min(start + limit, characters.length);
+    if (end < characters.length) {
+      const midpoint = start + Math.ceil(limit / 2);
+      let boundary = end;
+      while (boundary > midpoint && !/[\s\p{P}]/u.test(characters[boundary - 1]!)) boundary--;
+      if (boundary > midpoint) end = boundary;
+    }
+    parts.push(characters.slice(start, end).join(''));
+    start = end;
+  }
+  return parts;
+};
+
 export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   readonly id = CUSTOM_TTS_PROVIDER_ID;
   readonly label = 'Custom TTS';
@@ -344,11 +371,99 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
   ): Promise<SpeechSynthesisResult> {
     const resolved = this.#resolve(req.voice);
     if (!resolved) throw new SpeechSynthesisPermanentError(`Unknown voice: ${req.voice}`);
-    if (signal.aborted) throw abortError();
     const { service, voice } = resolved;
+    const limit = maxSpeechCharacters(service);
+    if (!limit || Array.from(req.text).length <= limit) {
+      return this.#synthesizeRequest(service, voice, req.text, signal);
+    }
+    const chunks: ArrayBuffer[] = [];
+    for (const part of splitSpeechText(req.text, limit)) {
+      if (!part.trim()) continue;
+      const result = await this.#synthesizeRequest(service, voice, part, signal);
+      chunks.push(result.audio);
+    }
+    if (!chunks.length) throw new SpeechSynthesisPermanentError('No text to synthesize');
+    return { audio: await joinSpeechAudio(chunks, signal), boundaries: [] };
+  }
+
+  get canBatchDownloads(): boolean {
+    return this.getServices().some(
+      (service) =>
+        readSynthesisLimit(service.maxSynthesisCharacters) !== undefined &&
+        !!miniMaxSpeechEndpoint(service),
+    );
+  }
+
+  async *synthesizeDownloadBatches(
+    sentences: SpeechDownloadSentence[],
+    signal: AbortSignal,
+  ): AsyncIterable<SpeechDownloadClip> {
+    for (let start = 0; start < sentences.length && !signal.aborted; ) {
+      const first = sentences[start++]!;
+      const config = this.#resolve(first.req.voice);
+      if (!config || !miniMaxSpeechEndpoint(config.service)) continue;
+      const limit = maxSpeechCharacters(config.service);
+      if (!limit) continue;
+
+      const batch = [first];
+      let size = Array.from(first.req.text).length;
+      while (start < sentences.length) {
+        const next = sentences[start]!;
+        const more = 1 + Array.from(next.req.text).length;
+        if (
+          size + more > limit ||
+          next.ordinal !== batch.at(-1)!.ordinal + 1 ||
+          next.req.voice !== first.req.voice ||
+          next.req.lang !== first.req.lang ||
+          next.req.pitch !== first.req.pitch
+        )
+          break;
+        batch.push(next);
+        size += more;
+        start++;
+      }
+      if (batch.length < 2) continue;
+
+      try {
+        const texts = batch.map(({ req }) => req.text);
+        const speech = await this.#synthesizeRequest(
+          config.service,
+          config.voice,
+          texts.join('\n'),
+          signal,
+          true,
+        );
+        if (!speech.subtitleUrl) return;
+        const timing = await getMiniMaxSpeechCuts(speech.subtitleUrl, texts, signal);
+        if (!timing || signal.aborted) return;
+        const clips = splitPcmWav(speech.audio, timing.cuts, timing.end);
+        if (!clips) return;
+        for (const [index, clip] of clips.entries()) {
+          if (signal.aborted) return;
+          yield { ordinal: batch[index]!.ordinal, result: { ...clip, boundaries: [] } };
+        }
+      } catch (err) {
+        if (err instanceof SpeechSynthesisFatalError && !signal.aborted) throw err;
+        // Timestamp support varies. Unfilled sentences use individual requests.
+        return;
+      }
+    }
+  }
+
+  async #synthesizeRequest(
+    service: CustomTTSService,
+    voice: string,
+    text: string,
+    signal: AbortSignal,
+    withSubtitles = false,
+  ): Promise<SpeechSynthesisResult & { subtitleUrl?: string }> {
+    if (signal.aborted) throw abortError();
+    const slot = waitForSpeechSlot(service, signal);
+    if (slot) await slot;
+    if (signal.aborted) throw abortError();
     if (usesOpenAIRealtime(service)) {
       return {
-        audio: await synthesizeOpenAIRealtime(service, req.text, voice, signal),
+        audio: await synthesizeOpenAIRealtime(service, text, voice, signal),
         boundaries: [],
       };
     }
@@ -365,13 +480,13 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
             model: service.model,
             messages: [
               ...(service.instructions ? [{ role: 'user', content: service.instructions }] : []),
-              { role: 'assistant', content: req.text },
+              { role: 'assistant', content: text },
             ],
             audio: { format: 'mp3', voice },
           }
         : {
             model: service.model,
-            input: req.text,
+            input: text,
             voice,
             ...(service.responseFormat !== 'none' && {
               response_format: service.responseFormat ?? 'mp3',
@@ -381,7 +496,18 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       const res = await getAIFetch()(miniMaxEndpoint?.href ?? speechEndpoint(service), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders(service) },
-        body: JSON.stringify(miniMaxEndpoint ? miniMaxSpeechBody(service, req.text, voice) : body),
+        body: JSON.stringify(
+          miniMaxEndpoint
+            ? {
+                ...miniMaxSpeechBody(service, text, voice),
+                ...(withSubtitles && {
+                  audio_setting: { format: 'wav' },
+                  subtitle_enable: true,
+                  subtitle_type: 'word',
+                }),
+              }
+            : body,
+        ),
         signal: controller.signal,
       });
       if (!res.ok) {
@@ -400,7 +526,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         throw new Error(message);
       }
       if (miniMaxEndpoint) {
-        return { audio: await decodeMiniMaxAudio(res, service.apiKey), boundaries: [] };
+        return { ...(await decodeMiniMaxSpeech(res, service.apiKey)), boundaries: [] };
       }
       const audio = isMiMo ? await decodeMiMoAudio(res) : unwrapNestedWav(await res.arrayBuffer());
       return { audio, boundaries: [] };

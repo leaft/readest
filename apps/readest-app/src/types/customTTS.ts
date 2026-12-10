@@ -10,6 +10,8 @@ export interface CustomTTSService {
   baseUrl: string;
   apiKey?: string;
   model: string;
+  requestsPerMinute?: number;
+  maxSynthesisCharacters?: number;
   /** Style instructions for models that take them (e.g. gpt-4o-mini-tts). */
   instructions?: string;
   /** HTTP speech format to request; unset means MP3. 'none' sends no format, for
@@ -25,3 +27,6 @@ export interface CustomTTSService {
   reincarnation?: string;
   lastSeenCipher?: Record<string, string>;
 }
+
+export const readSynthesisLimit = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;

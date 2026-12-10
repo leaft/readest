@@ -14,6 +14,8 @@ const service: CustomTTSService = {
   baseUrl: 'http://127.0.0.1:8880/v1',
   apiKey: 'sk-secret',
   model: 'kokoro',
+  requestsPerMinute: 60,
+  maxSynthesisCharacters: 1200,
   instructions: 'Calm.',
   responseFormat: 'none',
   voices: 'Kore, Puck',
@@ -67,6 +69,8 @@ describe('customTTSAdapter', () => {
     'instructions',
     'responseFormat',
     'voices',
+    'requestsPerMinute',
+    'maxSynthesisCharacters',
     'disabled',
   ] as const)('clearing %s reaches other devices', (key) => {
     const before = customTTSAdapter.pack(service);
@@ -75,6 +79,21 @@ describe('customTTSAdapter', () => {
     expect(after[key]).toBe(key === 'disabled' ? false : null);
     const unpacked = customTTSAdapter.unpackRow(row({ ...before, ...after }), '');
     expect(unpacked).not.toHaveProperty(key);
+  });
+
+  test('older configurations and malformed limits remain usable without limits', () => {
+    const packed = customTTSAdapter.pack(service);
+    delete packed['requestsPerMinute'];
+    delete packed['maxSynthesisCharacters'];
+    for (const fields of [
+      packed,
+      { ...packed, requestsPerMinute: '10', maxSynthesisCharacters: -1 },
+    ]) {
+      const unpacked = customTTSAdapter.unpackRow(row(fields), '');
+      expect(unpacked?.model).toBe('kokoro');
+      expect(unpacked).not.toHaveProperty('requestsPerMinute');
+      expect(unpacked).not.toHaveProperty('maxSynthesisCharacters');
+    }
   });
 
   test('rejects rows without a name, base URL or model', () => {

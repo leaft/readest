@@ -52,6 +52,12 @@ export interface CacheWarmer {
     sentences: { lang: string; text: string }[],
     signal?: AbortSignal,
   ): Promise<boolean>;
+  warmDownloadBatches?(
+    section: number,
+    sentences: DownloadableSentence[],
+    signal: AbortSignal | undefined,
+    onCached: (ordinal: number) => void,
+  ): Promise<void>;
   // The ordinals of this section's sentences already in the cache, with
   // their marks recorded (in a few queries for the whole section).
   cachedSentences?(
@@ -140,24 +146,32 @@ export class TTSDownloader {
         return ok;
       };
 
+      const remaining = new Set(missing.map(({ ordinal }) => ordinal));
+      await this.#warmer.warmDownloadBatches?.(sectionIndex, missing, signal, (ordinal) => {
+        if (!remaining.delete(ordinal)) return;
+        done++;
+        synthesized++;
+        report();
+      });
+      const pending = missing.filter(({ ordinal }) => remaining.has(ordinal));
       const windowed = await this.#warmer.prefetchSentences?.(
-        missing.map(({ lang, text }) => ({ lang, text })),
+        pending.map(({ lang, text }) => ({ lang, text })),
         signal,
       );
 
       let failed = false;
       let next = 0;
       const workers = windowed
-        ? missing.map(warm)
+        ? pending.map(warm)
         : Array.from(
-            { length: Math.min(missing.length, SENTENCE_DOWNLOAD_CONCURRENCY) },
+            { length: Math.min(pending.length, SENTENCE_DOWNLOAD_CONCURRENCY) },
             async () => {
-              while (!signal?.aborted && next < missing.length) {
-                const sentence = missing[next++]!;
+              while (!signal?.aborted && next < pending.length) {
+                const sentence = pending[next++]!;
                 try {
                   if (!(await warm(sentence))) failed = true;
                 } catch (err) {
-                  next = missing.length;
+                  next = pending.length;
                   throw err;
                 }
               }
