@@ -29,17 +29,22 @@ vi.mock('@/components/Dialog', () => ({
   default: ({
     isOpen,
     header,
+    headerDetail,
     children,
     boxClassName,
   }: {
     isOpen: boolean;
     header?: React.ReactNode;
+    headerDetail?: React.ReactNode;
     children: React.ReactNode;
     boxClassName?: string;
   }) =>
     isOpen ? (
       <div role='dialog' className='modal-box' data-box-class={boxClassName}>
-        {header}
+        <header>
+          {header}
+          {headerDetail}
+        </header>
         {children}
       </div>
     ) : null,
@@ -124,6 +129,7 @@ vi.mock('@/app/reader/components/tts/TTSChaptersView', () => ({
 
 import TTSPlayerSheet from '@/app/reader/components/tts/TTSPlayerSheet';
 import { TTSUtils } from '@/services/tts/TTSUtils';
+import { useTTSDownloadStore } from '@/store/ttsDownloadStore';
 
 const waitFor = <T,>(callback: () => T | Promise<T>) =>
   waitForWithOptions(callback, { interval: 1 });
@@ -232,6 +238,7 @@ describe('TTSPlayerSheet', () => {
 
   afterEach(() => {
     cleanup();
+    useTTSDownloadStore.setState({ items: {}, outputByBook: {} });
     vi.clearAllMocks();
     localStorage.removeItem('ttsFavoriteVoices');
   });
@@ -944,6 +951,26 @@ describe('TTSPlayerSheet', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
     expect(props.onTogglePlay).toHaveBeenCalledOnce();
     expect(routerPush).not.toHaveBeenCalled();
+  });
+
+  test('puts the download rate below the offline audio title in the fixed header', () => {
+    const downloads = makeDownloads();
+    const store = useTTSDownloadStore.getState();
+    const chapter = { key: 'c1', label: 'One', depth: 0, startSection: 0, endSection: 1 };
+    store.setInProgress(store.enqueue(chapter, 'b1'));
+    store.addOutput('b1', 4800, 12 * 60_000);
+    render(
+      <TTSPlayerSheet
+        {...makeProps({ downloads: { ...downloads, items: store.itemsForBook('b1') } })}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText('Offline Audio'));
+    const header = screen.getByText('Offline Audio').closest('header');
+    expect(header?.contains(screen.getByText('Downloading · 4,800 characters/min'))).toBe(true);
+    expect(header?.contains(screen.getByText('Last minute: 12 min of playable audio added'))).toBe(
+      true,
+    );
+    expect(header?.contains(screen.getByText('chapters-view'))).toBe(false);
   });
 
   test('offline audio row: a free user sees a Premium badge and is routed to upgrade', () => {

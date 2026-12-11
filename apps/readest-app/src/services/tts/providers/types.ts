@@ -37,8 +37,8 @@ export interface SpeechDownloadSentence {
   req: SpeechSynthesisRequest;
 }
 
-export interface SpeechDownloadClip {
-  ordinal: number;
+export interface SpeechDownloadBatch {
+  ordinals: number[];
   result: SpeechSynthesisResult;
 }
 
@@ -141,14 +141,15 @@ export interface SpeechProvider {
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): void;
-  // Opt-in for download providers with reliable sentence boundaries. Omitted
-  // ordinals are synthesized through the normal single-sentence path.
+  // Whole clips covering contiguous ordinals. The source text determines
+  // their playback ranges, independently of provider timestamps.
   readonly canBatchDownloads?: boolean;
   synthesizeDownloadBatches?(
     sentences: SpeechDownloadSentence[],
     signal: AbortSignal,
     download?: DownloadSynthesisOptions,
-  ): AsyncIterable<SpeechDownloadClip>;
+    reuse?: (ordinals: number[]) => Promise<SpeechSynthesisResult | null>,
+  ): AsyncIterable<SpeechDownloadBatch>;
   // The cache already has this sentence (e.g. a synced pack arrived): a
   // prefetching provider settles it and stops synthesizing it.
   fulfill?(req: SpeechSynthesisRequest, result: SpeechSynthesisResult): void;

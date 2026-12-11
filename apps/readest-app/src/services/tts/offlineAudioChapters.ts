@@ -12,15 +12,16 @@ export interface OfflineAudioChapter extends DownloadChapter {
   complete: boolean;
 }
 
+const hasDownload = (status: SectionCacheStatus) =>
+  status.pinned || status.active || status.partialDownload;
+
 export const downloadedChapterRows = (
   chapters: DownloadChapter[],
   statuses: Map<number, SectionCacheStatus>,
   sectionLabel: (index: number) => string,
 ): OfflineAudioChapter[] => {
   const pending = new Set(
-    [...statuses]
-      .filter(([, status]) => status.pinned || status.active)
-      .map(([section]) => section),
+    [...statuses].filter(([, status]) => hasDownload(status)).map(([section]) => section),
   );
   const rows: OfflineAudioChapter[] = [];
   for (const chapter of chapters) {
@@ -75,7 +76,7 @@ export const loadOfflineAudioChapters = async (
   const live = asTTSController(ttsSessionManager.getSessionByHash(bookHash)?.controller);
   const statuses = await (live?.getOfflineAudioStatuses() ??
     readBookTTSDownloadStatuses(appService, bookHash));
-  if (![...statuses.values()].some((status) => status.pinned || status.active)) return [];
+  if (![...statuses.values()].some(hasDownload)) return [];
   let chapters: DownloadChapter[] = [];
   const currentDoc = live?.view?.book;
   if (currentDoc) {

@@ -25,7 +25,13 @@
 import { md5 } from 'js-md5';
 import type { DatabaseService, DatabaseRow } from '@/types/database';
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
-import type { TTSCacheEntry, TTSCacheStore } from './cache';
+import type { SectionCacheStatus } from '../downloadChapters';
+import {
+  SPEECH_BATCH_KEY_PREFIX,
+  type CachedSpeechBatch,
+  type TTSCacheEntry,
+  type TTSCacheStore,
+} from './cache';
 
 // Pack file IO, rooted at the book's packs directory. Injected because the
 // backends differ (tauri plugin-fs natively, OPFS on the web later) and so
@@ -54,6 +60,7 @@ export interface TTSPackSidecarEntry {
   length: number;
   boundaries: TTSWordBoundary[];
   durationMs?: number;
+  batchKeys?: string[];
 }
 
 export interface TTSPackSidecar {
@@ -62,6 +69,7 @@ export interface TTSPackSidecar {
   keysFingerprint: string;
   totalSize: number;
   entries: TTSPackSidecarEntry[];
+  marks?: { label: string; key: string }[];
 }
 
 export const packSidecarName = (packName: string): string => packName.replace(/\.mp3$/, '.json');
@@ -163,6 +171,19 @@ const TOUCH_FLUSH_LIMIT = 64;
 // Rows per multi-row statement, under SQLite's oldest 999-parameter limit.
 const BATCH_ROWS = 300;
 
+const encodeSpeechMetadata = ({
+  boundaries,
+  batchKeys,
+}: Pick<TTSCacheEntry, 'boundaries' | 'batchKeys'>) =>
+  JSON.stringify(batchKeys ? { boundaries, batchKeys } : boundaries);
+
+const decodeSpeechMetadata = (encoded: string): Pick<TTSCacheEntry, 'boundaries' | 'batchKeys'> => {
+  const data = JSON.parse(encoded) as
+    | TTSWordBoundary[]
+    | Pick<TTSCacheEntry, 'boundaries' | 'batchKeys'>;
+  return Array.isArray(data) ? { boundaries: data } : data;
+};
+
 // importPack stores synced packs under a fingerprint prefixed with this, so a
 // pack adopted from another device never equals the local manifest
 // fingerprint yet still counts as "current" for its section.
@@ -246,7 +267,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     }
     return {
       audio,
-      boundaries: JSON.parse(row.boundaries) as TTSWordBoundary[],
+      ...decodeSpeechMetadata(row.boundaries),
       durationMs: row.duration_ms ?? undefined,
     };
   }
@@ -337,6 +358,30 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     return cached;
   }
 
+  async getSectionBatches(section: number): Promise<CachedSpeechBatch[]> {
+    await this.#ensureSchema();
+    const rows = await this.#db.select<
+      DatabaseRow & { key: string; ordinal: number; label: string; boundaries: string }
+    >(
+      `SELECT mm.key, mm.ordinal, mm.mark AS label, e.boundaries FROM manifest_marks mm
+         JOIN entries e ON mm.key = e.key
+        WHERE mm.section = ? AND mm.key LIKE ? ORDER BY mm.ordinal`,
+      [section, `${SPEECH_BATCH_KEY_PREFIX}%`],
+    );
+    const batches: CachedSpeechBatch[] = [];
+    for (const [key, marks] of Map.groupBy(rows, (row) => row.key)) {
+      const { batchKeys } = decodeSpeechMetadata(marks[0]!.boundaries);
+      if (batchKeys?.length !== marks.length) continue;
+      if (marks.some(({ ordinal }, index) => ordinal !== marks[0]!.ordinal + index)) continue;
+      batches.push({
+        key,
+        marks: marks.map(({ ordinal, label }) => ({ ordinal, label })),
+        sourceKeys: batchKeys,
+      });
+    }
+    return batches;
+  }
+
   #packValidator() {
     const fs = this.#packFs;
     const sizes = new Map<string, number>();
@@ -378,7 +423,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
           meta?.provider ?? '',
           meta?.voice ?? '',
           new Uint8Array(entry.audio),
-          JSON.stringify(entry.boundaries),
+          encodeSpeechMetadata(entry),
           entry.durationMs ?? null,
           size,
           timestamp,
@@ -391,7 +436,11 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   // Ordered mark names for a section, from the timeline enumeration. An
   // identical re-registration keeps the recorded keys; a changed list (voice
   // or text changes reshape marks rarely; section edits do) resets them.
-  async registerSectionMarks(section: number, marks: string[]): Promise<void> {
+  async registerSectionMarks(
+    section: number,
+    marks: string[],
+    preserveDownload = false,
+  ): Promise<void> {
     await this.#ensureSchema();
     await this.#write(async () => {
       const fingerprint = md5(JSON.stringify(marks));
@@ -400,6 +449,10 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
         [section],
       );
       if (existing[0]?.fingerprint === fingerprint) return;
+      if (preserveDownload && existing.length) {
+        const saved = await this.getSectionBatches(section);
+        if (saved.length) return;
+      }
       await this.#db.execute('INSERT OR REPLACE INTO manifests VALUES (?, ?, ?)', [
         section,
         fingerprint,
@@ -431,12 +484,18 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   // The client observed the sentence at this ordinal actually synthesizing
   // under this cache key. Ordinal-keyed: mark names restart per block, but
   // the timeline enumeration ordinal is unique within the section.
-  async recordMarkKey(section: number, ordinal: number, key: string): Promise<void> {
+  async recordMarkKey(
+    section: number,
+    ordinal: number,
+    key: string,
+    preserveBatch = false,
+  ): Promise<void> {
     await this.#ensureSchema();
     await this.#write(async () => {
       await this.#db.execute(
-        'UPDATE manifest_marks SET key = ? WHERE section = ? AND ordinal = ?',
-        [key, section, ordinal],
+        `UPDATE manifest_marks SET key = ? WHERE section = ? AND ordinal = ?
+          AND (? = 0 OR key IS NULL OR key NOT LIKE ?)`,
+        [key, section, ordinal, preserveBatch ? 1 : 0, `${SPEECH_BATCH_KEY_PREFIX}%`],
       );
     });
   }
@@ -476,27 +535,23 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     });
   }
 
-  // A completed explicit download remains pinned only when compaction
-  // produced its durable section pack. Incomplete sections fall back to
-  // ordinary warm-cache data and can be retried later.
+  // Only confirm completion when every section still has a pack to pin.
+  // The caller releases the active pins on failure and can resume later.
   async completeDownloadSections(sections: number[]): Promise<void> {
     await this.#ensureSchema();
     await this.#transaction(async () => {
       for (const section of new Set(sections)) {
-        const pack = await this.#db.select<DatabaseRow & { id: number }>(
-          'SELECT id FROM packs WHERE section = ? LIMIT 1',
+        const { rowsAffected } = await this.#db.execute(
+          `UPDATE pinned_sections
+              SET active = active - 1, pinned = 1
+            WHERE section = ? AND active > 0 AND EXISTS (
+              SELECT 1 FROM packs p JOIN manifests m ON m.section = p.section
+               WHERE p.section = pinned_sections.section AND ${CURRENT_PACK_PREDICATE}
+            )`,
           [section],
         );
-        if (pack.length) {
-          await this.#db.execute(
-            `UPDATE pinned_sections
-                SET active = MAX(active - 1, 0), pinned = 1
-              WHERE section = ?`,
-            [section],
-          );
-        } else {
-          await this.#releaseDownloadSection(section);
-        }
+        if (!rowsAffected)
+          throw new Error(`Could not finalize offline audio for section ${section}`);
       }
     });
   }
@@ -511,12 +566,10 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   }
 
   async #releaseDownloadSection(section: number): Promise<void> {
+    // Keep the download record so partial audio can still be managed. With
+    // active and pinned both zero it remains eligible for ordinary eviction.
     await this.#db.execute(
       'UPDATE pinned_sections SET active = MAX(active - 1, 0) WHERE section = ?',
-      [section],
-    );
-    await this.#db.execute(
-      'DELETE FROM pinned_sections WHERE section = ? AND active = 0 AND pinned = 0',
       [section],
     );
   }
@@ -546,7 +599,12 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   async hasDownloads(): Promise<boolean> {
     await this.#ensureSchema();
     const rows = await this.#db.select<DatabaseRow & { section: number }>(
-      'SELECT section FROM pinned_sections WHERE active > 0 OR pinned = 1 LIMIT 1',
+      `SELECT ps.section FROM pinned_sections ps
+        WHERE ps.active > 0 OR ps.pinned = 1 OR EXISTS (
+          SELECT 1 FROM manifest_marks mm JOIN entries e ON e.key = mm.key
+           WHERE mm.section = ps.section AND (e.audio IS NOT NULL OR e.pack_id IS NOT NULL)
+        )
+        LIMIT 1`,
     );
     return rows.length > 0;
   }
@@ -573,7 +631,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       sections ??
       (
         await this.#db.select<DatabaseRow & { section: number }>(
-          'SELECT section FROM pinned_sections WHERE active > 0 OR pinned = 1',
+          'SELECT section FROM pinned_sections',
         )
       ).map(({ section }) => section);
     if (!selected.length) return;
@@ -683,6 +741,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     const rows = await this.#db.select<
       DatabaseRow & {
         key: string;
+        mark: string;
         boundaries: string;
         duration_ms: number | null;
         pack_id: number | null;
@@ -690,7 +749,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
         pack_length: number | null;
       }
     >(
-      `SELECT mm.key, e.boundaries, e.duration_ms,
+      `SELECT mm.key, mm.mark, e.boundaries, e.duration_ms,
               e.pack_id, e.pack_offset, e.pack_length
          FROM manifest_marks mm
          JOIN entries e ON e.key = mm.key
@@ -718,7 +777,12 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       boundaries: string;
       durationMs: number | null;
     }[] = [];
+    const wholeBatches = new Set<string>();
     for (const row of rows) {
+      if (row.key.startsWith(SPEECH_BATCH_KEY_PREFIX)) {
+        if (wholeBatches.has(row.key)) continue;
+        wholeBatches.add(row.key);
+      }
       let audio = await readLooseAudio(row.key);
       if (!audio) {
         // This sentence was packed into another section first (identical text
@@ -751,7 +815,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
           key: part.key,
           offset,
           length: part.bytes.length,
-          boundaries: JSON.parse(part.boundaries) as TTSWordBoundary[],
+          ...decodeSpeechMetadata(part.boundaries),
           durationMs: part.durationMs ?? undefined,
         });
       }
@@ -762,13 +826,14 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     // keys encode provider/voice/pitch/text, so two devices reading the same
     // section with different voices produce different pack names. That is
     // what makes packs safe to sync: same name always means same bytes.
-    const keysFingerprint = md5(JSON.stringify(parts.map((p) => p.key)));
+    const keysFingerprint = md5(JSON.stringify(rows.map((row) => row.key)));
     const sidecar: TTSPackSidecar = {
       version: 1,
       section,
       keysFingerprint,
       totalSize,
       entries: sidecarEntries,
+      ...(wholeBatches.size && { marks: rows.map(({ mark, key }) => ({ label: mark, key })) }),
     };
     return this.#adoptPack(merged, sidecar, fingerprint);
   }
@@ -846,7 +911,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
               packId,
               entry.offset,
               entry.length,
-              JSON.stringify(entry.boundaries),
+              encodeSpeechMetadata(entry),
               entry.durationMs ?? null,
               entry.length,
               timestamp,
@@ -897,8 +962,22 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       `${IMPORTED_FINGERPRINT_PREFIX}${sidecar.keysFingerprint}`,
     );
     if (adopted) {
-      const keys = sidecar.entries.map((entry) => entry.key);
-      for (const listener of this.#importListeners) listener(keys);
+      if (sidecar.marks?.length && sidecar.marks.every(({ key }) => keys.has(key))) {
+        const manifests = await this.#db.select<DatabaseRow & { fingerprint: string }>(
+          'SELECT fingerprint FROM manifests WHERE section = ?',
+          [sidecar.section],
+        );
+        const labels = sidecar.marks.map(({ label }) => label);
+        if (!manifests.length || manifests[0]?.fingerprint === md5(JSON.stringify(labels))) {
+          await this.registerSectionMarks(sidecar.section, labels);
+          await this.recordMarkKeys(
+            sidecar.section,
+            sidecar.marks.map(({ key }, ordinal) => ({ ordinal, key })),
+          );
+        }
+      }
+      const importedKeys = sidecar.entries.map((entry) => entry.key);
+      for (const listener of this.#importListeners) listener(importedKeys);
     }
     return adopted;
   }
@@ -912,17 +991,9 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
   // Per-section download status for the podcast UI. `recorded` is the count
   // of manifest sentences that have a cached key; `total` is the manifest
   // size; `packed` means the whole section compacted into a pack file.
-  async getSectionStatuses(): Promise<
-    Map<
-      number,
-      { total: number; recorded: number; packed: boolean; pinned: boolean; active: boolean }
-    >
-  > {
+  async getSectionStatuses(): Promise<Map<number, SectionCacheStatus>> {
     await this.#ensureSchema();
-    const out = new Map<
-      number,
-      { total: number; recorded: number; packed: boolean; pinned: boolean; active: boolean }
-    >();
+    const out = new Map<number, SectionCacheStatus>();
     const totals = await this.#db.select<DatabaseRow & { section: number; total: number }>(
       'SELECT section, COUNT(*) AS total FROM manifest_marks GROUP BY section',
     );
@@ -934,14 +1005,23 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
         pinned: false,
         active: false,
       });
-    const recorded = await this.#db.select<DatabaseRow & { section: number; recorded: number }>(
-      `SELECT mm.section, COUNT(*) AS recorded FROM manifest_marks mm
+    const packAvailable = this.#packValidator();
+    const recorded = await this.#db.select<
+      DatabaseRow & { section: number; recorded: number; path: string | null; size: number }
+    >(
+      `SELECT mm.section, COUNT(*) AS recorded,
+              CASE WHEN e.audio IS NULL THEN p.path ELSE NULL END AS path,
+              CASE WHEN e.audio IS NULL THEN p.size ELSE 0 END AS size
+         FROM manifest_marks mm
          JOIN entries e ON e.key = mm.key
-        GROUP BY mm.section`,
+         LEFT JOIN packs p ON p.id = e.pack_id
+        WHERE e.audio IS NOT NULL OR p.path IS NOT NULL
+        GROUP BY mm.section, 3, 4`,
     );
     for (const row of recorded) {
+      if (row.path && !(await packAvailable(row.path, row.size))) continue;
       const entry = out.get(row.section);
-      if (entry) entry.recorded = row.recorded;
+      if (entry) entry.recorded += row.recorded;
     }
     const packed = await this.#db.select<
       DatabaseRow & {
@@ -955,7 +1035,6 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       `SELECT p.section, p.path, p.size, p.keys_fingerprint, ${ORDERED_MARK_KEYS} AS keys
          FROM packs p JOIN manifests m ON m.section = p.section AND ${CURRENT_PACK_PREDICATE}`,
     );
-    const packAvailable = this.#packValidator();
     for (const row of packed) {
       // A synced pack can be present before marks are mapped locally. Once
       // all marks have keys, require the pack for those exact keys.
@@ -976,8 +1055,13 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
     }
     const pins = await this.#db.select<
       DatabaseRow & { section: number; active: number; pinned: number }
-    >('SELECT section, active, pinned FROM pinned_sections WHERE active > 0 OR pinned = 1');
+    >('SELECT section, active, pinned FROM pinned_sections');
     for (const row of pins) {
+      if (!row.active && !row.pinned) {
+        const partial = out.get(row.section);
+        if (partial && (partial.packed || partial.recorded > 0)) partial.partialDownload = true;
+        continue;
+      }
       const entry = out.get(row.section) ?? {
         total: 0,
         recorded: 0,
@@ -1010,7 +1094,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
       let seconds = row.duration_ms != null ? row.duration_ms / 1000 : 0;
       if (!(seconds > 0)) {
         try {
-          const boundaries = JSON.parse(row.boundaries) as TTSWordBoundary[];
+          const { boundaries } = decodeSpeechMetadata(row.boundaries);
           const last = boundaries[boundaries.length - 1];
           // Boundary offsets are Edge wire ticks (100ns) from stream start.
           if (last) seconds = (last.offset + last.duration) / 10_000_000;
@@ -1018,6 +1102,8 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
           continue;
         }
       }
+      const { batchKeys } = decodeSpeechMetadata(row.boundaries);
+      if (batchKeys?.length) seconds /= batchKeys.length;
       if (seconds > 0) out.set(row.ordinal, seconds);
     }
     return out;
@@ -1110,7 +1196,7 @@ export class SqliteTTSCacheStore implements TTSCacheStore {
         key: entry.key,
         offset: entry.pack_offset,
         length: entry.pack_length,
-        boundaries: JSON.parse(entry.boundaries) as TTSWordBoundary[],
+        ...decodeSpeechMetadata(entry.boundaries),
         durationMs: entry.duration_ms ?? undefined,
       })),
     };

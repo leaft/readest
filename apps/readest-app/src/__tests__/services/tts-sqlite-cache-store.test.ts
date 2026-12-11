@@ -55,6 +55,29 @@ describe('SqliteTTSCacheStore', () => {
     expect((await store.getSectionStatuses()).get(2)).toMatchObject({ active: true, recorded: 1 });
   });
 
+  test('clearing all offline audio includes partial chapters whose active pin is gone', async () => {
+    const store = makeStore(1024 * 1024);
+    await store.beginDownloadSections([1]);
+    await store.registerSectionMarks(1, ['0:0', '0:1']);
+    await store.put('partial', entry(8));
+    await store.recordMarkKey(1, 0, 'partial');
+    await store.cancelDownloadSections([1]);
+    await store.put('unassociated', entry(8));
+
+    expect(await store.hasDownloads()).toBe(true);
+    expect((await store.getSectionStatuses()).get(1)).toMatchObject({
+      active: false,
+      partialDownload: true,
+      recorded: 1,
+    });
+
+    await store.clearDownloads();
+
+    expect(await store.hasDownloads()).toBe(false);
+    expect(await store.cachedKeys(['partial', 'unassociated'])).toEqual(new Set(['unassociated']));
+    expect((await store.getSectionStatuses()).has(1)).toBe(false);
+  });
+
   test('registers a long section in a few statements, keeping recorded keys', async () => {
     const store = makeStore(1024 * 1024);
     const marks = Array.from({ length: 300 }, (_, i) => `0:s${i}`);
@@ -102,8 +125,11 @@ describe('SqliteTTSCacheStore', () => {
       `INSERT INTO entries (key, audio, pack_id, boundaries, size, created_at, accessed_at)
        VALUES ('detached', NULL, NULL, '[]', 0, 1, 1)`,
     );
+    await store.registerSectionMarks(4, ['0:0']);
+    await store.recordMarkKey(4, 0, 'detached');
     expect(await store.get('detached')).toBeNull();
     expect(await store.cachedKeys(['kept', 'detached'])).toEqual(new Set(['kept']));
+    expect((await store.getSectionStatuses()).get(4)).toMatchObject({ recorded: 0, packed: false });
   });
 
   test('round-trips audio, boundaries, and duration', async () => {

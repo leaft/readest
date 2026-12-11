@@ -5,6 +5,7 @@ import { MULTILINGUAL_LANG, TTSGranularity, TTSMark, TTSVoice } from './types';
 import { AppService } from '@/types/system';
 import { parseSSMLMarks } from '@/utils/ssml';
 import type { TTSController } from './TTSController';
+import type { SectionCacheStatus } from './downloadChapters';
 import { TTSUtils } from './TTSUtils';
 import { groupProviderVoices } from './voiceGroups';
 import { alignBoundariesToSpeech, findBoundaryIndexAtTime } from './wordHighlight';
@@ -17,7 +18,7 @@ import {
   recordMeasuredDuration,
   recordProvisionalDuration,
 } from './ttsDuration';
-import { CachingProvider } from './providers/cache';
+import { CachingProvider, type CachedSpeechBatch } from './providers/cache';
 import {
   SpeechProvider,
   SpeechSynthesisFatalError,
@@ -244,7 +245,7 @@ export class BufferedTTSClient implements TTSClient {
     );
   };
 
-  async *speak(ssml: string, signal: AbortSignal, preload = false) {
+  async *speak(ssml: string, signal: AbortSignal, preload = false, stored?: SpeechSynthesisResult) {
     const { marks } = parseSSMLMarks(ssml, this.#primaryLang);
 
     if (preload) {
@@ -281,7 +282,14 @@ export class BufferedTTSClient implements TTSClient {
     await this.#player.ensureContext();
     this.#isPlaying = true;
 
-    this.#runScheduler(marks, signal, generation, queue, chunkMeta);
+    this.#runScheduler(
+      stored ? marks.slice(0, 1) : marks,
+      signal,
+      generation,
+      queue,
+      chunkMeta,
+      stored,
+    );
 
     let abortHandler: (() => void) | null = null;
     try {
@@ -297,13 +305,18 @@ export class BufferedTTSClient implements TTSClient {
         if (event.kind === 'chunk-start') {
           const meta = chunkMeta[event.index];
           if (!meta) continue;
-          const located = this.controller?.dispatchSpeakMark(meta.mark);
+          const located = stored ? null : this.controller?.dispatchSpeakMark(meta.mark);
           if (located && meta.req && this.provider instanceof CachingProvider) {
             // The sentence audibly played: record its cache key against the
             // section manifest so a fully covered section can compact.
-            void this.provider.recordMark(located.sectionIndex, located.sentenceIndex, meta.req);
+            void this.provider.recordMark(
+              located.sectionIndex,
+              located.sentenceIndex,
+              meta.req,
+              true,
+            );
           }
-          this.#startWordTracking(generation, event.index, meta);
+          if (!stored) this.#startWordTracking(generation, event.index, meta);
           yield {
             code: 'boundary',
             message: `Start chunk: ${meta.mark.name}`,
@@ -452,12 +465,13 @@ export class BufferedTTSClient implements TTSClient {
     generation: number,
     queue: AsyncQueue<SpeakQueueEvent>,
     chunkMeta: ChunkMeta[],
+    stored?: SpeechSynthesisResult,
   ): Promise<void> {
     const rate = this.#rate;
     try {
       for (const [index, mark] of marks.entries()) {
         if (signal.aborted || this.#activeGeneration !== generation) return;
-        await this.#prefetchAhead(marks, index, signal);
+        if (!stored) await this.#prefetchAhead(marks, index, signal);
         // Voices resolve per mark: mixed-language sections speak (and record
         // durations under) the voice actually used for each sentence.
         const voiceId = await this.getVoiceIdFromLang(mark.language);
@@ -473,7 +487,9 @@ export class BufferedTTSClient implements TTSClient {
         if (index === 0) this.#playingParagraphKey = this.#preparedKey(req, rate);
         let audio: { data: ArrayBuffer; boundaries: TTSWordBoundary[] } | undefined;
         try {
-          audio = await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
+          audio = stored
+            ? { data: stored.audio, boundaries: [] }
+            : await this.#synthesizeWithRetry(mark.language, mark.text, voiceId, signal);
         } catch (error) {
           if (error instanceof SpeechSynthesisFatalError) {
             // Nothing later can succeed either (e.g. the daily quota is used up).
@@ -534,10 +550,14 @@ export class BufferedTTSClient implements TTSClient {
               gapSec: gapAfterSentence(this.#sentenceGapSec, mark.text),
             });
             meta.trimmedDurationSec = durationSec;
-            this.#recordDurations(voiceId, mark.text, audio.boundaries, durationSec);
+            if (!stored) this.#recordDurations(voiceId, mark.text, audio.boundaries, durationSec);
           } catch (error) {
             console.warn('Failed to enqueue TTS audio for:', mark.text, error);
-            queue.push({ kind: 'chunk-skip', markName: mark.name });
+            queue.push(
+              stored
+                ? { kind: 'error', message: String(error) }
+                : { kind: 'chunk-skip', markName: mark.name },
+            );
           }
           continue;
         }
@@ -545,15 +565,20 @@ export class BufferedTTSClient implements TTSClient {
         const webPlayer = this.#player;
         let prepared: PreparedChunk;
         try {
-          const ahead = index === 0 ? this.#takePrepared(req, rate) : null;
+          const ahead = !stored && index === 0 ? this.#takePrepared(req, rate) : null;
           prepared = await (ahead ?? this.#prepareChunkBuffer(webPlayer, audio.data, rate));
         } catch (error) {
           // Malformed MP3 must not dead-end the session: same UX as no-audio.
           console.warn('Failed to decode TTS audio for:', mark.text, error);
-          queue.push({ kind: 'chunk-skip', markName: mark.name });
+          queue.push(
+            stored
+              ? { kind: 'error', message: String(error) }
+              : { kind: 'chunk-skip', markName: mark.name },
+          );
           continue;
         }
-        this.#recordDurations(voiceId, mark.text, audio.boundaries, prepared.trimmedDurationSec);
+        if (!stored)
+          this.#recordDurations(voiceId, mark.text, audio.boundaries, prepared.trimmedDurationSec);
 
         const ready = await this.#player.waitUntilReady(generation);
         if (!ready || signal.aborted) return;
@@ -760,9 +785,13 @@ export class BufferedTTSClient implements TTSClient {
     this.#paragraphGapSec = sec;
   }
 
-  registerSectionManifest(section: number, marks: string[]): Promise<void> | void {
+  registerSectionManifest(
+    section: number,
+    marks: string[],
+    preserveDownload?: boolean,
+  ): Promise<void> | void {
     if (this.provider instanceof CachingProvider) {
-      return this.provider.registerSectionManifest(section, marks);
+      return this.provider.registerSectionManifest(section, marks, preserveDownload);
     }
   }
 
@@ -832,9 +861,22 @@ export class BufferedTTSClient implements TTSClient {
     );
   }
 
-  // The ordinals of a section's sentences already stored, with their marks
-  // recorded, keyed exactly as warmSentence keys them (a whole section in a
-  // few queries).
+  async getSectionBatches(section: number): Promise<CachedSpeechBatch[]> {
+    return this.provider instanceof CachingProvider ? this.provider.getSectionBatches(section) : [];
+  }
+
+  async matchesBatchMark(batch: CachedSpeechBatch, index: number, mark: TTSMark): Promise<boolean> {
+    if (!(this.provider instanceof CachingProvider)) return false;
+    const [request] = await this.#requestsFor([mark]);
+    return this.provider.matchesBatchMark(batch, index, request!);
+  }
+
+  async readBatch(key: string): Promise<SpeechSynthesisResult | null> {
+    return this.provider instanceof CachingProvider ? this.provider.readBatch(key) : null;
+  }
+
+  // Map the download's marks using the same keys as warmSentence, and tell the
+  // downloader which ordinals already have audio on disk.
   async cachedSentences(
     section: number,
     sentences: { ordinal: number; lang: string; text: string }[],
@@ -924,12 +966,7 @@ export class BufferedTTSClient implements TTSClient {
     if (this.provider instanceof CachingProvider) await this.provider.compact();
   }
 
-  async getSectionCacheStatuses(): Promise<
-    Map<
-      number,
-      { total: number; recorded: number; packed: boolean; pinned: boolean; active: boolean }
-    >
-  > {
+  async getSectionCacheStatuses(): Promise<Map<number, SectionCacheStatus>> {
     if (!(this.provider instanceof CachingProvider)) return new Map();
     return this.provider.getSectionStatuses();
   }

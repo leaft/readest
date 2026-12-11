@@ -44,6 +44,7 @@ import { getBookProgress } from '@/store/readerProgressStore';
 import { MULTILINGUAL_LANG } from '@/services/tts/types';
 import { getPagePreviewText, getSampleText } from '@/services/tts/voicePreviewText';
 import Dialog from '@/components/Dialog';
+import TTSDownloadSpeed from '@/components/TTSDownloadSpeed';
 import {
   BoxedList,
   SettingsInput,
@@ -566,6 +567,11 @@ const TTSPlayerSheet = ({
       snapHeight={showLyrics ? 0.8 : 0.65}
       title={_('Read Aloud')}
       header={header}
+      headerDetail={
+        view === 'chapters' && downloads.items[0] ? (
+          <TTSDownloadSpeed bookHash={downloads.items[0].bookHash} />
+        ) : undefined
+      }
       // The voice list keeps one height, so folding a group never resizes the
       // sheet; the other views fit their content. A size dragged out with the
       // corner grip (usePlayerResize) overrides both, up to the whole window.

@@ -482,6 +482,7 @@ export interface TTSConfig {
   ttsLocation: string;
   ttsHighlightOptions: TTSHighlightOptions;
   ttsHighlightGranularity: TTSHighlightGranularity;
+  ttsSubtitleHighlight?: boolean;
   ttsMediaMetadata: TTSMediaMetadataMode;
   ttsPlayerStyle: TTSPlayerStyle;
   ttsSkipInlineAnnotations: boolean;

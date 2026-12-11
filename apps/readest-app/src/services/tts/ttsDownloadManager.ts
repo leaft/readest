@@ -12,13 +12,14 @@
 
 import type { TTSDownloadItem } from '@/store/ttsDownloadStore';
 import { useTTSDownloadStore } from '@/store/ttsDownloadStore';
-import type { DownloadChapter } from './downloadChapters';
-import { SpeechSynthesisFatalError } from './providers/types';
+import type { DownloadChapter, SectionCacheStatus } from './downloadChapters';
+import { SpeechSynthesisFatalError, SpeechSynthesisPermanentError } from './providers/types';
 import type { TTSController } from './TTSController';
 import type { SectionDownloadProgress, TTSDownloader } from './TTSDownloader';
 
 const QUEUE_KEY = 'readest_tts_download_queue';
 const QUEUE_SCHEMA_VERSION = 1;
+const MANUAL_RETRY_PRIORITY = 0;
 // Each retry resumes from cached sentences.
 const PARALLEL_CHAPTERS = 2;
 const RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 16_000, 30_000];
@@ -75,18 +76,23 @@ export class TTSDownloadManager {
 
   queueChapter(bookHash: string, chapter: DownloadChapter, priority: number = 10): void {
     this.#ensureLoaded();
-    if (!this.#enqueueChapter(bookHash, chapter, priority)) return;
+    if (!this.#enqueueChapter(bookHash, chapter, priority, MANUAL_RETRY_PRIORITY)) return;
     this.#blockedBooks.delete(bookHash);
     this.persist();
     void this.processQueue();
   }
 
-  #enqueueChapter(bookHash: string, chapter: DownloadChapter, priority: number): boolean {
+  #enqueueChapter(
+    bookHash: string,
+    chapter: DownloadChapter,
+    priority: number,
+    retryPriority?: number,
+  ): boolean {
     const store = useTTSDownloadStore.getState();
     const existing = store.itemForChapter(bookHash, chapter.key);
     if (existing?.status === 'pending' || existing?.status === 'in_progress') return false;
     if (existing?.status === 'failed') {
-      store.requeue(existing.id);
+      store.requeue(existing.id, retryPriority);
       return true;
     }
     store.enqueue(chapter, bookHash, priority);
@@ -101,6 +107,7 @@ export class TTSDownloadManager {
     this.#voiceGenerations.set(bookHash, (this.#voiceGenerations.get(bookHash) ?? 0) + 1);
     this.#blockedBooks.delete(bookHash);
     const store = useTTSDownloadStore.getState();
+    store.forgetCompleted(bookHash);
     for (const active of [...this.#activeDownloads.values()]) {
       if (active.bookHash !== bookHash) continue;
       active.abortController.abort();
@@ -141,6 +148,20 @@ export class TTSDownloadManager {
     void this.processQueue();
   }
 
+  // Old caches dropped their download record on failure. The persisted queue
+  // still has the section range needed to clear that partial audio.
+  attemptedSections(bookHash: string): number[] {
+    this.#ensureLoaded();
+    const sections = new Set<number>();
+    for (const item of useTTSDownloadStore.getState().itemsForBook(bookHash)) {
+      if (item.status === 'pending' && !item.startedAt && !item.done && !item.retries) continue;
+      for (let section = item.startSection; section < item.endSection; section++) {
+        sections.add(section);
+      }
+    }
+    return [...sections];
+  }
+
   // Remove a book's queued downloads, or only the rows that overlap the
   // selected sections. Pause other attempts before the library edits the DB.
   async removeBook(bookHash: string, sections?: number[]): Promise<void> {
@@ -160,6 +181,7 @@ export class TTSDownloadManager {
     try {
       await this.#removeDownloads(bookHash, sections, true);
       await controller.clearDownloads(sections);
+      useTTSDownloadStore.getState().forgetCompleted(bookHash, sections);
       return true;
     } finally {
       for (const section of sections) {
@@ -297,7 +319,7 @@ export class TTSDownloadManager {
       if (sections.length === 0) {
         // Everything already packed while queued: nothing to download.
         if (useTTSDownloadStore.getState().items[item.id]?.status === 'pending') {
-          store.removeItem(item.id);
+          store.completeItem(item.id, statuses);
           this.#orders.delete(item.id);
           this.persist();
         }
@@ -328,12 +350,12 @@ export class TTSDownloadManager {
       store.setInProgress(item.id);
 
       const isCurrent = () => this.#activeDownloads.get(item.id) === active;
-      const finish = (error?: string) => {
+      const finish = (result: string | ReadonlyMap<number, SectionCacheStatus>) => {
         if (!isCurrent()) return;
         this.#activeDownloads.delete(item.id);
-        if (error) this.#fail(item.id, error, !downloader.parallelChapters);
+        if (typeof result === 'string') this.#fail(item.id, result, true);
         else {
-          store.removeItem(item.id);
+          store.completeItem(item.id, result);
           this.#orders.delete(item.id);
         }
         this.persist();
@@ -377,16 +399,19 @@ export class TTSDownloadManager {
       // A resolved synthesis attempt is not necessarily a successful download:
       // enumeration can be skipped, and offline/permanent misses resolve false.
       // The packed cache is the source of truth for whether the chapter is done.
-      const finalStatuses = await controller.getSectionCacheStatuses(sections);
+      const finalStatuses = await controller.getSectionCacheStatuses(range);
       if (!isCurrent()) {
         await this.#cancelActive(active);
         return true;
       }
-      const incomplete = sections.some((section) => !finalStatuses.get(section)?.packed);
-      if (incomplete) {
+      const finalizing = new Set(sections);
+      const incomplete = range.filter((section) => {
+        const status = finalStatuses.get(section);
+        return !status?.packed || (!status.pinned && !finalizing.has(section));
+      });
+      if (incomplete.length) {
         console.warn(
-          `[TTS] download FAIL item=${item.id}` +
-            ` incompleteSections=[${sections.filter((s) => !finalStatuses.get(s)?.packed).join(',')}]`,
+          `[TTS] download FAIL item=${item.id}` + ` incompleteSections=[${incomplete.join(',')}]`,
         );
         await this.#cancelActive(active);
         finish('Download incomplete');
@@ -397,23 +422,19 @@ export class TTSDownloadManager {
           await this.#cancelActive(active);
           return true;
         }
-        finish();
+        finish(finalStatuses);
       }
     } catch (err) {
       if (active) {
         await this.#cancelActive(active);
         if (this.#activeDownloads.get(item.id) !== active) return true;
         this.#activeDownloads.delete(item.id);
-        if (downloader.parallelChapters) {
-          if (err instanceof SpeechSynthesisFatalError) {
-            const blockers = this.#blockedBooks.get(item.bookHash) ?? new Set<string>();
-            blockers.add(item.id);
-            this.#blockedBooks.set(item.bookHash, blockers);
-          }
-          this.#fail(item.id, err instanceof Error ? err.message : String(err), false);
-        } else {
-          this.#failWith(item.id, err);
+        if (downloader.parallelChapters && err instanceof SpeechSynthesisFatalError) {
+          const blockers = this.#blockedBooks.get(item.bookHash) ?? new Set<string>();
+          blockers.add(item.id);
+          this.#blockedBooks.set(item.bookHash, blockers);
         }
+        this.#failWith(item.id, err);
         this.persist();
       } else if (useTTSDownloadStore.getState().items[item.id] === current) {
         this.#failWith(item.id, err);
@@ -431,8 +452,9 @@ export class TTSDownloadManager {
   }
 
   #failWith(id: string, err: unknown): void {
-    // A fatal failure (quota) would only fail again.
-    const retryable = !(err instanceof SpeechSynthesisFatalError);
+    const retryable =
+      !(err instanceof SpeechSynthesisFatalError) &&
+      !(err instanceof SpeechSynthesisPermanentError);
     this.#fail(id, err instanceof Error ? err.message : String(err), retryable);
   }
 

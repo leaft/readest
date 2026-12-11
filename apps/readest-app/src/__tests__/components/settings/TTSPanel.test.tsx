@@ -125,6 +125,39 @@ describe('TTSPanel voice library row', () => {
 
   afterEach(cleanup);
 
+  it('defaults subtitle highlighting on and saves either choice through the same switch', () => {
+    const { rerender } = render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+    const toggle = screen.getByRole<HTMLInputElement>('checkbox', {
+      name: /Subtitle Highlighting/,
+    });
+    expect(toggle.checked).toBe(true);
+    fireEvent.click(toggle);
+    expect(saveViewSettings).toHaveBeenCalledWith(
+      {},
+      '',
+      'ttsSubtitleHighlight',
+      false,
+      false,
+      false,
+    );
+    try {
+      state.viewSettings.ttsSubtitleHighlight = false;
+      rerender(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
+      expect(toggle.checked).toBe(false);
+      fireEvent.click(toggle);
+      expect(saveViewSettings).toHaveBeenCalledWith(
+        {},
+        '',
+        'ttsSubtitleHighlight',
+        true,
+        false,
+        false,
+      );
+    } finally {
+      delete state.viewSettings.ttsSubtitleHighlight;
+    }
+  });
+
   it("names the language's default voice, else says it is automatic", async () => {
     const { unmount } = render(<TTSPanel bookKey='' onRegisterReset={vi.fn()} />);
     expect(await screen.findByText('English · Automatic')).toBeTruthy();

@@ -9,6 +9,7 @@
 
 import { md5 } from 'js-md5';
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
+import type { SectionCacheStatus } from '../downloadChapters';
 import type { TTSVoice } from '../types';
 import type {
   DownloadSynthesisOptions,
@@ -24,6 +25,15 @@ export interface TTSCacheEntry {
   audio: ArrayBuffer;
   boundaries: TTSWordBoundary[];
   durationMs?: number;
+  batchKeys?: string[];
+}
+
+export const SPEECH_BATCH_KEY_PREFIX = 'batch:';
+
+export interface CachedSpeechBatch {
+  key: string;
+  marks: { ordinal: number; label: string }[];
+  sourceKeys: string[];
 }
 
 export interface TTSCacheStore {
@@ -33,6 +43,7 @@ export interface TTSCacheStore {
   // Which of these keys are cached, in one lookup (a download checks a whole
   // section at once).
   cachedKeys?(keys: string[]): Promise<Set<string>>;
+  getSectionBatches?(section: number): Promise<CachedSpeechBatch[]>;
   // Called with the keys a synced pack brought, once it is imported.
   onImported?(listener: (keys: string[]) => void): void;
   put(
@@ -42,8 +53,17 @@ export interface TTSCacheStore {
   ): Promise<void>;
   // Section manifest hooks (see the pack-compaction design): ordered mark
   // labels per section, and the observed synthesis key per sentence ordinal.
-  registerSectionMarks?(section: number, marks: string[]): Promise<void>;
-  recordMarkKey?(section: number, ordinal: number, key: string): Promise<void>;
+  registerSectionMarks?(
+    section: number,
+    marks: string[],
+    preserveDownload?: boolean,
+  ): Promise<void>;
+  recordMarkKey?(
+    section: number,
+    ordinal: number,
+    key: string,
+    preserveBatch?: boolean,
+  ): Promise<void>;
   // recordMarkKey for many ordinals of a section at once.
   recordMarkKeys?(section: number, marks: { ordinal: number; key: string }[]): Promise<void>;
   beginDownloadSections?(sections: number[]): Promise<void>;
@@ -56,12 +76,7 @@ export interface TTSCacheStore {
   // Returns the pack count (SqliteTTSCacheStore) or void (BookTTSCacheStore).
   compact?(): Promise<number | void>;
   // Per-section download status + total size, for the podcast UI.
-  getSectionStatuses?(): Promise<
-    Map<
-      number,
-      { total: number; recorded: number; packed: boolean; pinned: boolean; active: boolean }
-    >
-  >;
+  getSectionStatuses?(): Promise<Map<number, SectionCacheStatus>>;
   // Per-ordinal audio durations (seconds) of a section's cached sentences for
   // one voice, boundary-derived without reading audio. Feeds the timeline's
   // duration hydration so downloaded chapters report a measured timeline.
@@ -159,7 +174,7 @@ export class CachingProvider implements SpeechProvider {
     const old = this.#recent.get(key);
     if (old) this.#recentBytes -= old.audio.byteLength;
     this.#recent.delete(key);
-    this.#recent.set(key, { audio: result.audio.slice(0), boundaries: result.boundaries });
+    this.#recent.set(key, { ...result, audio: result.audio.slice(0) });
     this.#recentBytes += result.audio.byteLength;
     for (const [oldest, entry] of this.#recent) {
       if (this.#recentBytes <= RECENT_BYTES) break;
@@ -252,8 +267,10 @@ export class CachingProvider implements SpeechProvider {
     const pending = this.#inflight.get(key);
     if (pending) {
       if (!options?.download && !options?.background) this.#playbackPriorities.get(key)?.abort();
+      const result = await pending;
+      if (options?.download) await this.#ensureDownload(key, req, result, signal, options.download);
       // Joiners get their own buffer: decodeAudioData detaches its input.
-      return pending.then((result) => ({ ...result, audio: result.audio.slice(0) }));
+      return { ...result, audio: result.audio.slice(0) };
     }
     if (options?.download) {
       const promotion = new AbortController();
@@ -267,7 +284,9 @@ export class CachingProvider implements SpeechProvider {
     this.#inflight.set(key, promise);
     this.#inflightReqs.set(key, req);
     try {
-      return await promise;
+      const result = await promise;
+      if (options?.download) await this.#ensureDownload(key, req, result, signal, options.download);
+      return result;
     } finally {
       // Always cleared — a failed slot must not poison the retry path.
       this.#inflight.delete(key);
@@ -296,19 +315,31 @@ export class CachingProvider implements SpeechProvider {
     const result = await this.#inner.synthesize(req, signal, options);
     if (options?.download) signal.throwIfAborted();
     this.#remember(key, result);
+    if (options?.download) return result;
     try {
-      if (options?.download) {
-        const { fresh } = await this.#storeDownload(key, req, result, signal);
-        if (fresh && !signal.aborted) {
-          options.download.onStored?.(Array.from(req.text).length, result.durationMs);
-        }
-      } else {
-        await this.#store.put(key, result, { provider: this.#inner.id, voice: req.voice });
-      }
+      await this.#store.put(key, result, { provider: this.#inner.id, voice: req.voice });
     } catch (err) {
       console.warn('TTS cache write failed; continuing uncached', err);
     }
     return result;
+  }
+
+  // Playback can use memory-only audio. A download must repair the missing
+  // disk entry even when it joins playback or reuses audio from a failed write.
+  async #ensureDownload(
+    key: string,
+    req: SpeechSynthesisRequest,
+    result: SpeechSynthesisResult,
+    signal: AbortSignal,
+    options: DownloadSynthesisOptions,
+  ): Promise<void> {
+    signal.throwIfAborted();
+    const legacyKeys = this.#keys(req).filter((candidate) => candidate !== key);
+    if (legacyKeys.length && (await this.#store.cachedKeys?.(legacyKeys))?.size) return;
+    const { available, fresh } = await this.#storeDownload(key, req, result, signal);
+    signal.throwIfAborted();
+    if (!available) throw new Error('Could not write offline audio to the cache');
+    if (fresh) options.onStored?.(Array.from(req.text).length, result.durationMs);
   }
 
   async #storeDownload(
@@ -363,7 +394,7 @@ export class CachingProvider implements SpeechProvider {
   // (prefetched before a synced pack brought it): it need not synthesize it.
   #served(req: SpeechSynthesisRequest, cached: SpeechSynthesisResult): SpeechSynthesisResult {
     this.#inner.fulfill?.(req, { audio: cached.audio.slice(0), boundaries: cached.boundaries });
-    return { audio: cached.audio.slice(0), boundaries: cached.boundaries };
+    return { ...cached, audio: cached.audio.slice(0) };
   }
 
   get canBatchDownloads(): boolean {
@@ -374,6 +405,23 @@ export class CachingProvider implements SpeechProvider {
     );
   }
 
+  async getSectionBatches(section: number): Promise<CachedSpeechBatch[]> {
+    try {
+      return (await this.#store.getSectionBatches?.(section)) ?? [];
+    } catch {
+      return [];
+    }
+  }
+
+  matchesBatchMark(batch: CachedSpeechBatch, index: number, req: SpeechSynthesisRequest): boolean {
+    return batch.sourceKeys[index] === this.#key(req);
+  }
+
+  async readBatch(key: string): Promise<TTSCacheEntry | null> {
+    // Read the durable copy, so clearing a download can't replay a stale in-memory clip.
+    return this.#store.get(key).catch(() => null);
+  }
+
   async warmDownloadBatches(
     section: number,
     sentences: SpeechDownloadSentence[],
@@ -382,37 +430,45 @@ export class CachingProvider implements SpeechProvider {
     download?: DownloadSynthesisOptions,
   ): Promise<void> {
     if (!this.canBatchDownloads) return;
-    const requests = new Map(
-      sentences.map(({ ordinal, req }) => [ordinal, { req, key: this.#key(req) }]),
-    );
-    for await (const { ordinal, result } of this.#inner.synthesizeDownloadBatches!(
+    const requests = new Map(sentences.map(({ ordinal, req }) => [ordinal, req]));
+    const identify = (ordinals: number[]) => {
+      const reqs = ordinals.map((ordinal) => requests.get(ordinal)!);
+      const batchKeys = reqs.map((req) => this.#key(req));
+      const key = `${SPEECH_BATCH_KEY_PREFIX}${md5(JSON.stringify([ordinals[0], batchKeys]))}`;
+      return { key, reqs, batchKeys };
+    };
+    for await (const { ordinals, result } of this.#inner.synthesizeDownloadBatches!(
       sentences,
       signal,
       download,
+      (ordinals) => {
+        const { key } = identify(ordinals);
+        const recent = this.#recent.get(key);
+        return recent ? Promise.resolve(recent) : this.readBatch(key);
+      },
     )) {
       if (signal.aborted) return;
-      const item = requests.get(ordinal);
-      if (!item || item.key !== this.#key(item.req)) continue;
-      try {
-        const { available, fresh } = await this.#storeDownload(item.key, item.req, result, signal);
-        if (signal.aborted) return;
-        if (!available) continue;
-        await this.#store.recordMarkKey?.(section, ordinal, item.key);
-        if (signal.aborted) return;
-        onCached(ordinal);
-        if (fresh) {
-          this.#remember(item.key, result);
-          download?.onStored?.(Array.from(item.req.text).length, result.durationMs);
-        }
-      } catch (err) {
-        console.warn('TTS batch cache write failed; retrying this sentence individually', err);
+      const { key, reqs, batchKeys } = identify(ordinals);
+      const entry = { ...result, batchKeys };
+      this.#remember(key, entry);
+      await this.#store.recordMarkKeys?.(
+        section,
+        ordinals.map((ordinal) => ({ ordinal, key })),
+      );
+      const { available, fresh } = await this.#storeDownload(key, reqs[0]!, entry, signal);
+      if (signal.aborted) return;
+      if (!available) throw new Error('Could not save offline audio batch');
+      for (const ordinal of ordinals) onCached(ordinal);
+      if (fresh) {
+        const characters = reqs.reduce((count, req) => count + Array.from(req.text).length, 0);
+        download?.onStored?.(characters, result.durationMs);
       }
     }
   }
 
-  // A download's sentences already stored, with their marks recorded, for a
-  // whole section in a few queries. Only stored audio counts: what is only
-  // in memory cannot pack.
+  // Check durable audio and map the section's marks before the workers start.
+  // Mapping misses as well as hits protects new writes from eviction as soon
+  // as they land, even when another sentence is written at the cache limit.
   async cachedSentences(
     section: number,
     sentences: { ordinal: number; req: SpeechSynthesisRequest }[],
@@ -423,13 +479,24 @@ export class CachingProvider implements SpeechProvider {
     }
     const keyed = sentences.map(({ ordinal, req }) => ({ ordinal, keys: this.#keys(req) }));
     try {
+      const batches = await this.getSectionBatches(section);
+      const byOrdinal = new Map(keyed.map(({ ordinal, keys }) => [ordinal, keys]));
+      for (const batch of batches) {
+        if (
+          batch.marks.every(({ ordinal }, index) =>
+            byOrdinal.get(ordinal)?.includes(batch.sourceKeys[index]!),
+          )
+        ) {
+          for (const { ordinal } of batch.marks) byOrdinal.get(ordinal)!.unshift(batch.key);
+        }
+      }
       const stored = await this.#store.cachedKeys(keyed.flatMap(({ keys }) => keys));
-      const hits = keyed.flatMap(({ ordinal, keys }) => {
-        const key = keys.find((candidate) => stored.has(candidate));
-        return key ? [{ ordinal, key }] : [];
-      });
-      if (record && hits.length) await this.#store.recordMarkKeys?.(section, hits);
-      return new Set(hits.map(({ ordinal }) => ordinal));
+      const marks = keyed.map(({ ordinal, keys }) => ({
+        ordinal,
+        key: keys.find((candidate) => stored.has(candidate)) ?? keys[0]!,
+      }));
+      if (record && marks.length) await this.#store.recordMarkKeys?.(section, marks);
+      return new Set(marks.filter(({ key }) => stored.has(key)).map(({ ordinal }) => ordinal));
     } catch {
       // Unreadable store: synthesize as if nothing were cached.
       return new Set();
@@ -437,21 +504,32 @@ export class CachingProvider implements SpeechProvider {
   }
 
   // Ordered sentence labels for a section, from the timeline enumeration.
-  async registerSectionManifest(section: number, marks: string[]): Promise<void> {
-    await this.#store.registerSectionMarks?.(section, marks).catch((err) => {
-      console.warn('TTS cache manifest registration failed', err);
-    });
+  async registerSectionManifest(
+    section: number,
+    marks: string[],
+    preserveDownload?: boolean,
+  ): Promise<void> {
+    await this.#store
+      .registerSectionMarks?.(section, marks, ...(preserveDownload ? [true] : []))
+      .catch((err) => {
+        console.warn('TTS cache manifest registration failed', err);
+      });
   }
 
   // The sentence at this ordinal audibly played from this synthesis request;
   // record its cache key so the section can compact once fully covered.
-  async recordMark(section: number, ordinal: number, req: SpeechSynthesisRequest): Promise<void> {
+  async recordMark(
+    section: number,
+    ordinal: number,
+    req: SpeechSynthesisRequest,
+    preserveBatch?: boolean,
+  ): Promise<void> {
     if (this.#inner.cacheable === false) return;
     try {
       const keys = this.#keys(req);
       const stored = keys.length > 1 ? await this.#store.cachedKeys?.(keys) : undefined;
       const key = keys.find((candidate) => stored?.has(candidate)) ?? keys[0]!;
-      await this.#store.recordMarkKey?.(section, ordinal, key);
+      await this.#store.recordMarkKey?.(section, ordinal, key, ...(preserveBatch ? [true] : []));
     } catch (err) {
       console.warn('TTS cache mark recording failed', err);
     }
@@ -471,8 +549,7 @@ export class CachingProvider implements SpeechProvider {
 
   async clearDownloads(sections?: number[]): Promise<void> {
     await this.#store.clearDownloads?.(sections);
-    // Audio kept in memory would be served without reaching the store again,
-    // so a re-downloaded section could never pack.
+    // Drop the memory cache too so an explicit clear removes the old audio.
     this.#recent.clear();
     this.#recentBytes = 0;
   }
@@ -481,12 +558,7 @@ export class CachingProvider implements SpeechProvider {
     await this.#store.compact?.();
   }
 
-  async getSectionStatuses(): Promise<
-    Map<
-      number,
-      { total: number; recorded: number; packed: boolean; pinned: boolean; active: boolean }
-    >
-  > {
+  async getSectionStatuses(): Promise<Map<number, SectionCacheStatus>> {
     return (await this.#store.getSectionStatuses?.()) ?? new Map();
   }
 

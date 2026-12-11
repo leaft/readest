@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { render, cleanup, fireEvent } from '@testing-library/react';
+import { render, cleanup, fireEvent, screen } from '@testing-library/react';
 import { page } from 'vitest/browser';
 
 vi.mock('@/hooks/useTranslation', () => ({
@@ -104,6 +104,34 @@ describe('Dialog on a phone', () => {
     );
     await expect.poll(() => getComputedStyle(box()).paddingTop).toBe('0px');
     expect(visibleCloseButtons()).toHaveLength(0);
+  });
+
+  it('keeps the detail under the title when a snapped sheet body scrolls', async () => {
+    await page.viewport(390, 844);
+    render(
+      <Dialog
+        isOpen
+        title='Offline Audio'
+        snapHeight={0.65}
+        headerDetail={<p>Downloading · 420 characters/min</p>}
+        onClose={vi.fn()}
+      >
+        <div className='h-[1200px]'>Chapter list</div>
+      </Dialog>,
+    );
+    const title = screen.getByText('Offline Audio');
+    const speed = screen.getByText('Downloading · 420 characters/min');
+    const chapters = screen.getByText('Chapter list');
+    const scroller = chapters.closest<HTMLElement>('.overflow-y-auto')!;
+    const top = speed.getBoundingClientRect().top;
+    expect(top).toBeGreaterThanOrEqual(title.getBoundingClientRect().bottom);
+    expect(speed.getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      scroller.getBoundingClientRect().top,
+    );
+    const initial = chapters.getBoundingClientRect().top;
+    scroller.scrollTop = 240;
+    await expect.poll(() => chapters.getBoundingClientRect().top).toBeLessThan(initial);
+    expect(speed.getBoundingClientRect().top).toBe(top);
   });
 
   it('keeps both on a sheet that fills the screen', async () => {

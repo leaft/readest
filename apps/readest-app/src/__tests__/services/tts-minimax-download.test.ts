@@ -7,7 +7,11 @@ vi.mock('@/services/ai/utils/httpFetch', () => ({ getAIFetch: () => fetchMock })
 import '@/services/environment';
 import { BufferedTTSClient } from '@/services/tts/BufferedTTSClient';
 import { TTSDownloader } from '@/services/tts/TTSDownloader';
-import { CachingProvider, type TTSCacheEntry } from '@/services/tts/providers/cache';
+import {
+  CachingProvider,
+  type CachedSpeechBatch,
+  type TTSCacheEntry,
+} from '@/services/tts/providers/cache';
 import { OpenAICompatibleSpeechProvider } from '@/services/tts/providers/openaiCompatible';
 
 const texts = ['甲甲。', '乙乙。', '丙丙。'];
@@ -38,14 +42,35 @@ const setup = async (
   maxSynthesisCharacters = service.maxSynthesisCharacters,
 ) => {
   const entries = new Map<string, TTSCacheEntry>();
+  const marks = new Map<number, Map<number, string>>();
+  const record = (section: number, ordinal: number, key: string) => {
+    const mapping = marks.get(section) ?? new Map<number, string>();
+    mapping.set(ordinal, key);
+    marks.set(section, mapping);
+  };
   const store = {
     get: async (key: string) => entries.get(key) ?? null,
     put: async (key: string, entry: TTSCacheEntry) => {
       entries.set(key, entry);
     },
     cachedKeys: async (keys: string[]) => new Set(keys.filter((key) => entries.has(key))),
-    recordMarkKeys: vi.fn(async () => {}),
-    recordMarkKey: vi.fn(async (_section: number, _ordinal: number, _key: string) => {}),
+    async getSectionBatches(section: number) {
+      const batches = new Map<string, CachedSpeechBatch>();
+      for (const [ordinal, key] of marks.get(section) ?? []) {
+        const sourceKeys = entries.get(key)?.batchKeys;
+        if (!sourceKeys) continue;
+        const batch = batches.get(key) ?? { key, marks: [], sourceKeys };
+        batch.marks.push({ ordinal, label: source[ordinal]!.label });
+        batches.set(key, batch);
+      }
+      return [...batches.values()];
+    },
+    recordMarkKeys: vi.fn(async (section: number, updates: { ordinal: number; key: string }[]) => {
+      updates.forEach(({ ordinal, key }) => record(section, ordinal, key));
+    }),
+    recordMarkKey: vi.fn(async (section: number, ordinal: number, key: string) =>
+      record(section, ordinal, key),
+    ),
   };
   const provider = new CachingProvider(
     new OpenAICompatibleSpeechProvider(
@@ -91,113 +116,7 @@ test('starts a second batch in the same chapter before the first one returns', a
   }
 });
 
-test('downloads nearby sentences in a single billed request and reuses each original cache key', async () => {
-  const { downloader, provider, store } = await setup();
-  fetchMock.mockReset().mockImplementation(async (url: string, init?: RequestInit) => {
-    if (url === 'https://cdn.example.test/timings.json') {
-      expect(new Headers(init?.headers).has('Authorization')).toBe(false);
-      // The service may put both sentences in one subtitle row.
-      return Response.json([
-        {
-          text: '甲甲。乙乙。',
-          time_begin: 0,
-          time_end: 6,
-          timestamped_words: [
-            { word: '甲甲', time_begin: 0, time_end: 2 },
-            { word: '乙乙', time_begin: 4, time_end: 6 },
-          ],
-        },
-      ]);
-    }
-    const body = JSON.parse(String(init?.body));
-    return Response.json({
-      data: {
-        audio: body.subtitle_enable ? batchWav : 'aabb',
-        ...(body.subtitle_enable && { subtitle_file: 'https://cdn.example.test/timings.json' }),
-      },
-    });
-  });
-
-  expect(await downloader.download([0])).toMatchObject({ completed: [0], synthesized: 3 });
-  const requests = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
-  expect(requests.map(([, init]) => JSON.parse(init.body).text)).toEqual([
-    '甲甲。\n乙乙。',
-    '丙丙。',
-  ]);
-  for (const [index, expected] of [
-    [0, [17, 0, 34, 0, 51, 0]],
-    [1, [68, 0, 85, 0, 102, 0]],
-  ] as const) {
-    const { audio } = await provider.synthesize(
-      { text: texts[index]!, lang: 'zh-CN', voice: 'native:narrator', pitch: 1 },
-      new AbortController().signal,
-    );
-    expect([...new Uint8Array(audio).slice(44)]).toEqual(expected);
-  }
-  expect(fetchMock).toHaveBeenCalledTimes(3);
-  expect(store.recordMarkKey.mock.calls.map(([section, ordinal]) => [section, ordinal])).toEqual([
-    [0, 0],
-    [0, 1],
-    [0, 2],
-  ]);
-});
-
-test('aligns a spoken number with repeated source offsets and a silent emoji', async () => {
-  const passages = ['12号。', '🌙 夜。'];
-  const source = passages.map((text, ordinal) => ({
-    text,
-    ordinal,
-    lang: 'zh-CN',
-    label: `0:${ordinal}`,
-  }));
-  const { downloader, provider } = await setup(source, 20);
-  fetchMock.mockReset().mockImplementation(async (url: string, init?: RequestInit) => {
-    if (url.endsWith('timings.json')) {
-      return Response.json([
-        {
-          text: '12号。🌙 夜。',
-          time_begin: 0,
-          time_end: 6,
-          timestamped_words: [
-            {
-              word: '12',
-              word_begin: 0,
-              word_end: 2,
-              pronounce_word: '十',
-              time_begin: 0,
-              time_end: 0.5,
-            },
-            {
-              word: '12',
-              word_begin: 0,
-              word_end: 2,
-              pronounce_word: '二',
-              time_begin: 0.5,
-              time_end: 1,
-            },
-            { word: '号', word_begin: 2, word_end: 3, time_begin: 1, time_end: 2 },
-            { word: '夜', word_begin: 8, word_end: 9, time_begin: 4, time_end: 6 },
-          ],
-        },
-      ]);
-    }
-    return Response.json({
-      data: JSON.parse(String(init?.body)).subtitle_enable
-        ? { audio: batchWav, subtitle_file: 'https://cdn.example.test/timings.json' }
-        : { audio: 'aabb' },
-    });
-  });
-
-  expect(await downloader.download([0])).toMatchObject({ completed: [0], synthesized: 2 });
-  const result = await provider.synthesize(
-    { text: passages[1]!, lang: 'zh-CN', voice: 'native:narrator', pitch: 1 },
-    new AbortController().signal,
-  );
-  expect([...new Uint8Array(result.audio).slice(44)]).toEqual([68, 0, 85, 0, 102, 0]);
-  expect(fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
-});
-
-test('falls back to individual synthesis when the returned timestamps do not match the book', async () => {
+test('saves one whole audio batch without requesting subtitles or resynthesizing its sentences', async () => {
   const { downloader, provider } = await setup();
   fetchMock.mockReset().mockImplementation(async (url: string, init?: RequestInit) => {
     if (url.endsWith('timings.json')) {
@@ -207,7 +126,7 @@ test('falls back to individual synthesis when the returned timestamps do not mat
     }
     const body = JSON.parse(String(init?.body));
     return Response.json({
-      data: body.subtitle_enable
+      data: body.text.includes('\n')
         ? { audio: batchWav, subtitle_file: 'https://cdn.example.test/timings.json' }
         : { audio: 'aabb' },
     });
@@ -217,50 +136,20 @@ test('falls back to individual synthesis when the returned timestamps do not mat
   const requests = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST');
   expect(requests.map(([, init]) => JSON.parse(init.body).text)).toEqual([
     '甲甲。\n乙乙。',
-    ...texts,
+    '丙丙。',
   ]);
-  const result = await provider.synthesize(
-    { text: texts[0]!, lang: 'zh-CN', voice: 'native:narrator', pitch: 1 },
-    new AbortController().signal,
-  );
-  expect([...new Uint8Array(result.audio)]).toEqual([0xaa, 0xbb]);
-  expect(fetchMock).toHaveBeenCalledTimes(5);
-});
-
-test('keeps a timed emoji in its own sentence when cutting the combined audio', async () => {
-  const passages = ['夜。', '🌙 风。'];
-  const source = passages.map((text, ordinal) => ({
-    text,
-    ordinal,
-    lang: 'zh-CN',
-    label: `0:${ordinal}`,
-  }));
-  const { downloader, provider } = await setup(source, 20);
-  fetchMock.mockReset().mockImplementation(async (url: string) =>
-    url.endsWith('timings.json')
-      ? Response.json([
-          {
-            text: '夜。🌙 风。',
-            time_begin: 0,
-            time_end: 6,
-            timestamped_words: [
-              { word: '夜', time_begin: 0, time_end: 1 },
-              { word: '🌙', time_begin: 2, time_end: 3 },
-              { word: '风', time_begin: 4, time_end: 6 },
-            ],
-          },
-        ])
-      : Response.json({
-          data: { audio: batchWav, subtitle_file: 'https://cdn.example.test/timings.json' },
-        }),
-  );
-  expect((await downloader.download([0])).completed).toEqual([0]);
-  const result = await provider.synthesize(
-    { text: passages[1]!, lang: 'zh-CN', voice: 'native:narrator', pitch: 1 },
-    new AbortController().signal,
-  );
-  expect([...new Uint8Array(result.audio).slice(44)]).toEqual([51, 0, 68, 0, 85, 0, 102, 0]);
+  expect(requests.every(([, init]) => !JSON.parse(init.body).subtitle_enable)).toBe(true);
   expect(fetchMock).toHaveBeenCalledTimes(2);
+
+  const [batch] = await provider.getSectionBatches(0);
+  expect(batch?.marks.map(({ ordinal }) => ordinal)).toEqual([0, 1]);
+  const result = await provider.readBatch(batch!.key);
+  expect([...new Uint8Array(result!.audio).slice(44)]).toEqual([
+    17, 0, 34, 0, 51, 0, 68, 0, 85, 0, 102, 0,
+  ]);
+  fetchMock.mockClear();
+  expect(await downloader.download([0])).toMatchObject({ completed: [0], synthesized: 0 });
+  expect(fetchMock).not.toHaveBeenCalled();
 });
 
 test('leaves previously cached audio in place and does not batch across its sentence', async () => {
@@ -279,7 +168,7 @@ test('leaves previously cached audio in place and does not batch across its sent
   ]);
 });
 
-test('counts a shared sentence only once when two chapters finish together', async () => {
+test('counts a shared batch only once when two chapters finish together', async () => {
   const { downloader, store } = await setup(sentences.slice(0, 2));
   const waitForWrites = Promise.withResolvers<void>();
   const put = store.put;
@@ -308,9 +197,6 @@ test('counts a shared sentence only once when two chapters finish together', asy
     waitForWrites.resolve();
     await work;
   }
-  expect(write).toHaveBeenCalledTimes(2);
-  expect(onStored.mock.calls).toEqual([
-    [3, 3],
-    [3, 3],
-  ]);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(onStored.mock.calls).toEqual([[6, undefined]]);
 });

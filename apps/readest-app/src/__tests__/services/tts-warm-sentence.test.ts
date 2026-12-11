@@ -6,7 +6,7 @@ import { describe, expect, test, vi } from 'vitest';
 // base class undefined when `EdgeTTSClient extends BufferedTTSClient` runs.
 import '@/services/tts/EdgeTTSClient';
 import { BufferedTTSClient } from '@/services/tts/BufferedTTSClient';
-import { CachingProvider, TTSCacheStore } from '@/services/tts/providers/cache';
+import { CachingProvider, computeTTSCacheKey, TTSCacheStore } from '@/services/tts/providers/cache';
 import type { SpeechProvider } from '@/services/tts/providers/types';
 
 describe('BufferedTTSClient.warmSentence', () => {
@@ -78,6 +78,12 @@ describe('BufferedTTSClient.cachedSentences', () => {
       { ordinal: 1, lang: 'en', text: 'Not yet.' },
     ]);
     expect(cached).toEqual(new Set([0]));
-    expect(recordMarkKeys).toHaveBeenCalledWith(3, [{ ordinal: 0, key }]);
+    expect(recordMarkKeys).toHaveBeenCalledWith(3, [
+      { ordinal: 0, key },
+      {
+        ordinal: 1,
+        key: computeTTSCacheKey('fake', { lang: 'en', voice: 'v1', text: 'Not yet.', pitch: 1 }),
+      },
+    ]);
   });
 });

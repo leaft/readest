@@ -4,6 +4,7 @@ import { useTranslation } from '@/hooks/useTranslation';
 import type { TTSController } from '@/services/tts/TTSController';
 import {
   chapterDownloadStatus,
+  chapterSections,
   deriveDownloadChapters,
   DownloadChapter,
   SectionCacheStatus,
@@ -19,6 +20,7 @@ export interface UseTTSDownloadsResult {
   statuses: Map<number, SectionCacheStatus>;
   cacheBytes: number;
   clearing: boolean;
+  clearError?: boolean;
   // This book's queue rows (pending/in_progress/failed); completed chapters
   // leave the queue and surface through the cache-status badges instead.
   items: TTSDownloadItem[];
@@ -27,9 +29,16 @@ export interface UseTTSDownloadsResult {
   downloadAll: () => void;
   cancelChapter: (chapter: DownloadChapter) => void;
   cancelAll: () => void;
-  clearDownloads: () => Promise<void>;
+  clearDownloads: (chapter?: DownloadChapter) => Promise<void>;
   statusOf: (chapter: DownloadChapter) => 'none' | 'partial' | 'complete';
   refresh: () => Promise<void>;
+}
+
+interface CacheSnapshot {
+  bookHash: string;
+  voiceId?: string;
+  statuses: Map<number, SectionCacheStatus>;
+  completed?: ReadonlyMap<number, SectionCacheStatus>;
 }
 
 // Orchestrates the podcast download surface: derives chapters from the TOC,
@@ -48,9 +57,10 @@ export const useTTSDownloads = (
   const _ = useTranslation();
   const getBookData = useBookDataStore((s) => s.getBookData);
   const [chapters, setChapters] = useState<DownloadChapter[]>([]);
-  const [statuses, setStatuses] = useState<Map<number, SectionCacheStatus>>(new Map());
+  const [cacheSnapshot, setCacheSnapshot] = useState<CacheSnapshot>();
   const [cacheBytes, setCacheBytes] = useState(0);
   const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState(false);
   const clearingRef = useRef(false);
   const refreshGeneration = useRef(0);
   const bookHash = getBookHashFromKey(bookKey);
@@ -59,10 +69,28 @@ export const useTTSDownloads = (
   const supported = !!controller?.canDownload();
 
   const allItems = useTTSDownloadStore((state) => state.items);
+  const completed = useTTSDownloadStore((state) => state.completedSections[bookHash]);
   const items = useMemo(
     () => Object.values(allItems).filter((item) => item.bookHash === bookHash),
     [allItems, bookHash],
   );
+  const statuses = useMemo(() => {
+    const snapshot =
+      cacheSnapshot?.bookHash === bookHash && cacheSnapshot.voiceId === voiceId
+        ? cacheSnapshot
+        : undefined;
+    const saved = snapshot?.statuses ?? new Map<number, SectionCacheStatus>();
+    if (!completed || completed === snapshot?.completed) return saved;
+
+    // A finished chapter leaves the queue before a book-wide read can return.
+    // Apply only confirmations newer than the start of that read, so a fresh
+    // disk result can still detect deleted files or a changed voice.
+    const current = new Map(saved);
+    for (const [section, status] of completed) {
+      if (status !== snapshot?.completed?.get(section)) current.set(section, status);
+    }
+    return current;
+  }, [bookHash, voiceId, cacheSnapshot, completed]);
 
   // Bind the book to the manager while a download-capable session is live so
   // queued items — including rows restored from a previous session — process.
@@ -106,27 +134,22 @@ export const useTTSDownloads = (
     const generation = ++refreshGeneration.current;
     const ctrl = getController();
     if (!ctrl) return;
+    const completed = useTTSDownloadStore.getState().completedSections[bookHash];
     const [nextStatuses, bytes] = await Promise.all([
       ctrl.getSectionCacheStatuses(),
       ctrl.getCacheBytes(),
     ]);
     if (generation !== refreshGeneration.current) return;
-    setStatuses(nextStatuses);
+    setCacheSnapshot({ bookHash, voiceId, statuses: nextStatuses, completed });
     setCacheBytes(bytes);
-  }, [getController]);
+  }, [bookHash, getController, voiceId]);
 
-  // Refresh on open so badges reflect what playback has already cached.
-  useEffect(() => {
-    if (isOpen) void refresh();
-  }, [isOpen, refresh, voiceId]);
-
-  // Refresh when the queue set changes (a chapter completed or failed);
-  // progress-only updates must not re-read the database.
+  // Reconcile after queue and completion changes without re-reading the cache
+  // on progress-only updates.
   const itemSnapshot = items.map((item) => `${item.id}:${item.status}`).join('|');
   useEffect(() => {
     if (isOpen) void refresh();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, itemSnapshot]);
+  }, [isOpen, refresh, itemSnapshot, completed]);
 
   const itemFor = useCallback(
     (chapter: DownloadChapter) =>
@@ -161,21 +184,39 @@ export const useTTSDownloads = (
     void ttsDownloadManager.removeBook(bookHash);
   }, [bookHash]);
 
-  const clearDownloads = useCallback(async () => {
-    if (clearingRef.current) return;
-    clearingRef.current = true;
-    setClearing(true);
-    const ctrl = getController();
-    try {
-      await ttsDownloadManager.removeBook(bookHash);
-      if (!ctrl) return;
-      await ctrl.clearDownloads();
-      await refresh();
-    } finally {
-      clearingRef.current = false;
-      setClearing(false);
-    }
-  }, [bookHash, getController, refresh]);
+  const clearDownloads = useCallback(
+    async (chapter?: DownloadChapter) => {
+      if (clearingRef.current) return;
+      clearingRef.current = true;
+      setClearing(true);
+      setClearError(false);
+      const sections = chapter && chapterSections(chapter);
+      try {
+        if (!(sections && (await ttsDownloadManager.clearAttachedSections(bookHash, sections)))) {
+          const ctrl = getController();
+          if (!ctrl) throw new Error('No offline audio controller');
+          if (sections) {
+            await ttsDownloadManager.removeBook(bookHash, sections);
+            await ctrl.clearDownloads(sections);
+          } else {
+            const attempted = ttsDownloadManager.attemptedSections(bookHash);
+            await ttsDownloadManager.removeBook(bookHash);
+            await ctrl.clearDownloads();
+            if (attempted.length) await ctrl.clearDownloads(attempted);
+          }
+          useTTSDownloadStore.getState().forgetCompleted(bookHash, sections);
+        }
+        await refresh();
+      } catch (error) {
+        console.warn('Failed to clear offline audio', error);
+        setClearError(true);
+      } finally {
+        clearingRef.current = false;
+        setClearing(false);
+      }
+    },
+    [bookHash, getController, refresh],
+  );
 
   const statusOf = useCallback(
     (chapter: DownloadChapter) => chapterDownloadStatus(chapter, statuses),
@@ -188,6 +229,7 @@ export const useTTSDownloads = (
     statuses,
     cacheBytes,
     clearing,
+    clearError,
     items,
     itemFor,
     downloadChapter,

@@ -91,6 +91,53 @@ describe('SqliteTTSCacheStore pack compaction', () => {
     expect(bytes[80]).toBe(3);
   });
 
+  test('stores a whole passage once and preserves the sentence mapping after reopen and import', async () => {
+    const section = 3;
+    const key = 'batch:book-clip';
+    const batchKeys = ['first-sentence', 'second-sentence'];
+    const audio = { ...sentence(1), batchKeys };
+    await store.beginDownloadSections([section]);
+    await store.registerSectionMarks(section, ['0:0', '1:0']);
+    await store.recordMarkKeys(section, [
+      { ordinal: 0, key },
+      { ordinal: 1, key },
+    ]);
+    await store.put(key, audio);
+    expect(await store.compact()).toBe(1);
+    await store.completeDownloadSections([section]);
+
+    const [name] = (await packFs.list()).filter((filename) => filename.endsWith('.mp3'));
+    const data = packFs.files.get(name!)!;
+    expect(data).toHaveLength(audio.audio.byteLength);
+    const mapped = [
+      {
+        key,
+        sourceKeys: batchKeys,
+        marks: [
+          { label: '0:0', ordinal: 0 },
+          { label: '1:0', ordinal: 1 },
+        ],
+      },
+    ];
+    const reopened = new SqliteTTSCacheStore(db, { budgetBytes: 1024 * 1024, packFs });
+    expect(await reopened.getSectionBatches(section)).toEqual(mapped);
+    expect(await reopened.get(key)).toMatchObject(audio);
+
+    const otherDb = await NodeDatabaseService.open(':memory:');
+    try {
+      const imported = new SqliteTTSCacheStore(otherDb, {
+        budgetBytes: 1024 * 1024,
+        packFs: new FakePackFs(),
+      });
+      const sidecar = (await packFs.readSidecar(packSidecarName(name!)))!;
+      expect(await imported.importPack(data.slice().buffer as ArrayBuffer, sidecar)).toBe(true);
+      expect(await imported.getSectionBatches(section)).toEqual(mapped);
+      expect(await imported.get(key)).toMatchObject(audio);
+    } finally {
+      await otherDb.close();
+    }
+  });
+
   // The database bridge returns a BLOB as one JSON number per byte, so a query
   // returning a whole section's audio held ~30x that section in memory: a long
   // chapter took the Android app past 5 GB. Each query may carry one sentence.
@@ -653,6 +700,18 @@ describe('SqliteTTSCacheStore pack compaction', () => {
     const statuses = await store.getSectionStatuses();
     expect(statuses.get(1)).toMatchObject({ pinned: false, active: true });
     expect(statuses.get(2)).toMatchObject({ pinned: false, active: true });
+  });
+
+  test('fails finalization if a section has no durable pack to pin', async () => {
+    await store.beginDownloadSections([1, 2]);
+    await cacheSection(1, ['m1'], ['k1']);
+    await store.compact();
+
+    await expect(store.completeDownloadSections([1, 2])).rejects.toThrow('section 2');
+
+    const statuses = await store.getSectionStatuses();
+    expect(statuses.get(1)).toMatchObject({ packed: true, pinned: false, active: true });
+    expect(statuses.get(2)).toMatchObject({ packed: false, pinned: false, active: true });
   });
 
   test('clearDownloads removes pinned audio while preserving ordinary warm cache entries', async () => {

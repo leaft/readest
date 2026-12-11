@@ -1,14 +1,13 @@
 import { create } from 'zustand';
-import type { DownloadChapter } from '@/services/tts/downloadChapters';
+import type { DownloadChapter, SectionCacheStatus } from '@/services/tts/downloadChapters';
 
 // Per-book TTS download queue backing the podcast-style chapter downloads in
 // the player sheet. Mirrors transferStore's shape so the queue behaves like
 // the cloud-sync transfer queue: one row per chapter, state machine
 // pending -> in_progress -> done (row dropped) or failed, deduped by id.
 //
-// Rows are removed when a chapter completes: the cache badges (statusOf)
-// already show 'Downloaded' for a fully cached chapter, so a queue row would
-// be pure history. Only pending/in_progress/failed rows are ever persisted.
+// Completing a chapter publishes its confirmed cache state as it leaves the
+// queue. Only pending/in_progress/failed rows are ever persisted.
 
 export type TTSDownloadStatus = 'pending' | 'in_progress' | 'failed';
 
@@ -33,7 +32,7 @@ export interface TTSDownloadItem {
   retries?: number;
   createdAt: number;
   startedAt?: number;
-  priority: number; // Lower = processed first ('Download all' batches win).
+  priority: number; // Lower runs first: manual retry, batch, then individual downloads.
 }
 
 interface OutputSample {
@@ -49,10 +48,13 @@ interface DownloadOutput {
 
 interface TTSDownloadState {
   items: Record<string, TTSDownloadItem>;
+  completedSections: Record<string, ReadonlyMap<number, SectionCacheStatus>>;
   outputByBook: Record<string, DownloadOutput>;
 
   enqueue: (chapter: DownloadChapter, bookHash: string, priority?: number) => string;
   removeItem: (id: string) => void;
+  completeItem: (id: string, statuses: ReadonlyMap<number, SectionCacheStatus>) => void;
+  forgetCompleted: (bookHash: string, sections?: number[]) => void;
   setInProgress: (id: string) => void;
   updateProgress: (id: string, done: number, total: number) => void;
   addOutput: (bookHash: string, characters: number, audioMs?: number) => void;
@@ -61,7 +63,7 @@ interface TTSDownloadState {
   // Back to pending for another run, counting the retry.
   setRetrying: (id: string) => void;
   // Back to pending to run from scratch (e.g. with another voice).
-  requeue: (id: string) => void;
+  requeue: (id: string, priority?: number) => void;
 
   itemsForBook: (bookHash: string) => TTSDownloadItem[];
   itemForChapter: (bookHash: string, chapterKey: string) => TTSDownloadItem | undefined;
@@ -74,6 +76,7 @@ interface TTSDownloadState {
 
 export const useTTSDownloadStore = create<TTSDownloadState>((set, get) => ({
   items: {},
+  completedSections: {},
   outputByBook: {},
 
   enqueue: (chapter, bookHash, priority = 10) => {
@@ -100,6 +103,34 @@ export const useTTSDownloadStore = create<TTSDownloadState>((set, get) => ({
       if (!state.items[id]) return state;
       const { [id]: _, ...remaining } = state.items;
       return { items: remaining };
+    });
+  },
+
+  completeItem: (id, statuses) => {
+    set((state) => {
+      const item = state.items[id];
+      if (!item) return state;
+      const { [id]: _, ...items } = state.items;
+      const completed = new Map(state.completedSections[item.bookHash]);
+      for (let section = item.startSection; section < item.endSection; section++) {
+        const status = statuses.get(section);
+        if (status?.packed) completed.set(section, { ...status, pinned: true, active: false });
+      }
+      return {
+        items,
+        completedSections: { ...state.completedSections, [item.bookHash]: completed },
+      };
+    });
+  },
+
+  forgetCompleted: (bookHash, sections) => {
+    set((state) => {
+      const { [bookHash]: completed, ...remaining } = state.completedSections;
+      if (!completed) return state;
+      if (!sections) return { completedSections: remaining };
+      const kept = new Map(completed);
+      for (const section of sections) kept.delete(section);
+      return { completedSections: kept.size ? { ...remaining, [bookHash]: kept } : remaining };
     });
   },
 
@@ -181,14 +212,22 @@ export const useTTSDownloadStore = create<TTSDownloadState>((set, get) => ({
     });
   },
 
-  requeue: (id) => {
+  requeue: (id, priority) => {
     set((state) => {
       const item = state.items[id];
       if (!item) return state;
       return {
         items: {
           ...state.items,
-          [id]: { ...item, status: 'pending', done: 0, total: 0, retries: 0, error: undefined },
+          [id]: {
+            ...item,
+            priority: priority ?? item.priority,
+            status: 'pending',
+            done: 0,
+            total: 0,
+            retries: 0,
+            error: undefined,
+          },
         },
       };
     });
@@ -211,6 +250,6 @@ export const useTTSDownloadStore = create<TTSDownloadState>((set, get) => ({
         restored[item.id] = item;
       }
     }
-    set({ items: restored, outputByBook: {} });
+    set({ items: restored, completedSections: {}, outputByBook: {} });
   },
 }));

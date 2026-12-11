@@ -104,22 +104,22 @@ const DownloadBadge: React.FC<DownloadBadgeProps> = ({
     );
   }
 
-  const [Icon, label, tone, onClick] =
-    status === 'complete'
-      ? [MdOfflinePin, _('Downloaded'), isEink ? 'text-base-content' : 'text-primary', null]
-      : failed || status === 'partial'
-        ? [MdDownloadForOffline, _('Resume download'), 'text-base-content/70', onDownload]
-        : [MdOutlineFileDownload, _('Download chapter'), 'text-base-content/70', onDownload];
+  const complete = status === 'complete' && !failed;
+  const [Icon, label, tone, onClick] = complete
+    ? [MdOfflinePin, _('Downloaded'), isEink ? 'text-base-content' : 'text-primary', null]
+    : failed || status === 'partial'
+      ? [MdDownloadForOffline, _('Resume download'), 'text-base-content/70', onDownload]
+      : [MdOutlineFileDownload, _('Download chapter'), 'text-base-content/70', onDownload];
 
   return (
     <button
       type='button'
       aria-label={`${label}: ${chapterLabel}`}
-      disabled={status === 'complete' || disabled}
+      disabled={complete || disabled}
       onClick={onClick ?? undefined}
       className={clsx(
         'touch-target flex shrink-0 items-center justify-center rounded-full',
-        status !== 'complete' && 'not-eink:hover:bg-base-200',
+        !complete && 'not-eink:hover:bg-base-200',
       )}
       style={{ width: size, height: size }}
     >

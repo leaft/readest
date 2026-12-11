@@ -73,12 +73,12 @@ const makeController = (parallelChapters = false) => {
 
 describe('TTSDownloadManager', () => {
   beforeEach(() => {
-    useTTSDownloadStore.setState({ items: {}, outputByBook: {} });
+    useTTSDownloadStore.setState({ items: {}, completedSections: {}, outputByBook: {} });
     localStorage.clear();
   });
 
   afterEach(() => {
-    useTTSDownloadStore.setState({ items: {}, outputByBook: {} });
+    useTTSDownloadStore.setState({ items: {}, completedSections: {}, outputByBook: {} });
     localStorage.clear();
   });
 
@@ -406,6 +406,37 @@ describe('TTSDownloadManager', () => {
     await vi.waitFor(() =>
       expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')).toBeUndefined(),
     );
+  });
+
+  test('a manual retry goes ahead of older pending chapters', async () => {
+    const { downloader, controller } = makeController();
+    const manager = new TTSDownloadManager();
+    manager.queueAll('book', [chapter('older', 0, 1), chapter('failed', 1, 2)]);
+    useTTSDownloadStore.getState().setFailed('book:failed', 'Download incomplete');
+
+    manager.queueChapter('book', chapter('failed', 1, 2));
+    manager.attachController('book', () => controller);
+
+    await vi.waitFor(() => expect(downloader.download).toHaveBeenCalledTimes(2));
+    expect(downloader.download.mock.calls.map(([sections]) => sections)).toEqual([[1], [0]]);
+  });
+
+  test('retries an incomplete custom chapter after a transient cache miss', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { downloader, controller } = makeController(true);
+      downloader.download.mockResolvedValueOnce({ completed: [], skipped: [0], synthesized: 0 });
+      const manager = new TTSDownloadManager();
+      manager.attachController('book', () => controller);
+      manager.queueChapter('book', chapter('a', 0, 1));
+
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      expect(downloader.download).toHaveBeenCalledTimes(2);
+      expect(useTTSDownloadStore.getState().itemForChapter('book', 'a')).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test('cancelling an active chapter aborts it and drops the row', async () => {

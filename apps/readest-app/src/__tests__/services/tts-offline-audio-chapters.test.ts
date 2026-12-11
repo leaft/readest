@@ -12,11 +12,13 @@ vi.mock('@/services/tts/TTSSessionManager', () => ({
   ttsSessionManager: { getSessionByHash: () => null },
 }));
 vi.mock('@/services/tts/providers/bookCacheStore', () => ({
-  readBookTTSDownloadStatuses: async () =>
-    new Map([
-      [3, status],
-      [4, status],
-    ]),
+  readBookTTSDownloadStatuses: async (_service: AppService, bookHash: string) =>
+    bookHash === 'partial'
+      ? new Map([[3, { ...status, pinned: false, packed: false, partialDownload: true }]])
+      : new Map([
+          [3, status],
+          [4, status],
+        ]),
 }));
 
 const sectionLabel = (index: number) => `Section ${index}`;
@@ -45,4 +47,14 @@ test('keeps existing downloads manageable after the book file is gone', async ()
     sectionLabel,
   );
   expect(chapters.map(({ label }) => label)).toEqual(['Section 4', 'Section 5']);
+});
+
+test('shows a partial download after a failed or cancelled attempt has released its pin', async () => {
+  const chapters = await loadOfflineAudioChapters(
+    {} as AppService,
+    'partial',
+    undefined,
+    sectionLabel,
+  );
+  expect(chapters.map(({ label, complete }) => [label, complete])).toEqual([['Section 4', false]]);
 });

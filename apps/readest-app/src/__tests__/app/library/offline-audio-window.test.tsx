@@ -25,7 +25,23 @@ vi.mock('@/hooks/useTranslation', () => ({
     text.replace(/{{(\w+)}}/g, (_match, key) => values?.[key] ?? ''),
 }));
 vi.mock('@/components/Dialog', () => ({
-  default: ({ children }: { children: ReactNode }) => <div role='dialog'>{children}</div>,
+  default: ({
+    children,
+    title,
+    headerDetail,
+  }: {
+    children: ReactNode;
+    title: string;
+    headerDetail?: ReactNode;
+  }) => (
+    <div role='dialog'>
+      <header>
+        {title}
+        {headerDetail}
+      </header>
+      {children}
+    </div>
+  ),
 }));
 vi.mock('@/services/tts/providers/bookCacheStore', () => ({
   listBookTTSDownloads: mocks.list,
@@ -38,6 +54,7 @@ vi.mock('@/services/tts/ttsDownloadManager', () => ({
   ttsDownloadManager: {
     removeBook: mocks.cancel,
     clearAttachedSections: vi.fn().mockResolvedValue(false),
+    attemptedSections: vi.fn(() => []),
   },
 }));
 vi.mock('@/services/tts/TTSSessionManager', () => ({
@@ -48,8 +65,26 @@ import {
   OfflineAudioWindow,
   showOfflineAudioWindow,
 } from '@/app/library/components/OfflineAudioWindow';
+import { useTTSDownloadStore } from '@/store/ttsDownloadStore';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  useTTSDownloadStore.setState({ items: {}, outputByBook: {} });
+});
+
+test('puts the selected book download rate in the fixed header', async () => {
+  const [chapter] = await mocks.sections();
+  const store = useTTSDownloadStore.getState();
+  store.setInProgress(store.enqueue(chapter!, 'fixture'));
+  store.addOutput('fixture', 420);
+  render(<OfflineAudioWindow />);
+  act(() => void showOfflineAudioWindow());
+  fireEvent.click(await screen.findByRole('button', { name: 'Fixture book' }));
+  const row = await screen.findByText('Alpha');
+  const header = screen.getByText('Offline Audio').closest('header');
+  expect(header?.contains(screen.getByText('Downloading · 420 characters/min'))).toBe(true);
+  expect(header?.contains(row)).toBe(false);
+});
 
 test('shows the saved episodes in the library and deletes one without opening the reader', async () => {
   render(<OfflineAudioWindow />);

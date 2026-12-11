@@ -24,6 +24,7 @@ export interface SectionCacheStatus {
   packed: boolean;
   pinned: boolean;
   active: boolean;
+  partialDownload?: boolean;
 }
 
 const flatten = (

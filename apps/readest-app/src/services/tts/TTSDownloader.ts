@@ -64,8 +64,8 @@ export interface CacheWarmer {
     onCached: (ordinal: number) => void,
     download?: DownloadSynthesisOptions,
   ): Promise<void>;
-  // The ordinals of this section's sentences already in the cache, with
-  // their marks recorded (in a few queries for the whole section).
+  // Map the section's marks and return the ordinals already in the cache.
+  // A read-only inspection can disable mark recording.
   cachedSentences?(
     section: number,
     sentences: DownloadableSentence[],

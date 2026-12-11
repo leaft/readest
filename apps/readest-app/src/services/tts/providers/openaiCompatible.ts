@@ -9,11 +9,10 @@
 import { getAIFetch } from '@/services/ai/utils/httpFetch';
 import { offlineConcurrency, pauseSpeechRequests, runSpeechRequest } from './speechRateLimit';
 import { type CustomTTSService, readSynthesisLimit } from '@/types/customTTS';
-import { joinSpeechAudio, splitPcmWav } from './speechPcm';
+import { joinSpeechAudio } from './speechPcm';
 import { MULTILINGUAL_LANG, type TTSVoice, type TTSVoicesGroup } from '../types';
 import {
   decodeMiniMaxSpeech,
-  getMiniMaxSpeechCuts,
   MINIMAX_TTS_VOICES,
   miniMaxSpeechBody,
   miniMaxSpeechEndpoint,
@@ -28,9 +27,8 @@ import {
   type SpeechProvider,
   type DownloadSynthesisOptions,
   type PrefetchOptions,
-  MINIMAX_SUBTITLE_ALIGNMENT_FAILED,
   type SpeechDownloadSentence,
-  type SpeechDownloadClip,
+  type SpeechDownloadBatch,
   SpeechSynthesisFatalError,
   SpeechSynthesisPermanentError,
   type SpeechSynthesisRequest,
@@ -441,19 +439,19 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     sentences: SpeechDownloadSentence[],
     signal: AbortSignal,
     download: DownloadSynthesisOptions = { order: 0 },
-  ): AsyncIterable<SpeechDownloadClip> {
+    reuse?: (ordinals: number[]) => Promise<SpeechSynthesisResult | null>,
+  ): AsyncIterable<SpeechDownloadBatch> {
     const batches = this.#downloadBatches(sentences);
     // Retain only a few returned WAVs per section while waiting for cache
     // writes. The shared scheduler sets the actual per-service HTTP limit.
     const controller = new AbortController();
     const stop = () => controller.abort(signal.reason);
     signal.addEventListener('abort', stop, { once: true });
-    type Outcome = { id: number; clips?: SpeechDownloadClip[] } | { id: number; error: unknown };
+    type Outcome = { id: number; batch?: SpeechDownloadBatch } | { id: number; error: unknown };
     const pending = new Map<number, Promise<Outcome>>();
     const sizes = new Map<number, number>();
     let bufferedCharacters = 0;
     let id = 0;
-    let subtitleFailures = 0;
     let next = batches.next();
     try {
       while (!signal.aborted && (!next.done || pending.size)) {
@@ -469,14 +467,21 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
           );
           if (bufferedCharacters + characters > 12_000) break;
           const batchId = id++;
+          const ordinals = batch.map(({ ordinal }) => ordinal);
           bufferedCharacters += characters;
           sizes.set(batchId, characters);
           pending.set(
             batchId,
-            this.#synthesizeBatch(service, voice, batch, controller.signal, download).then(
-              (clips) => ({ id: batchId, clips }),
-              (error: unknown) => ({ id: batchId, error }),
-            ),
+            Promise.resolve(reuse?.(ordinals))
+              .then((result) =>
+                result
+                  ? { ordinals, result }
+                  : this.#synthesizeBatch(service, voice, batch, controller.signal, download),
+              )
+              .then(
+                (batch) => ({ id: batchId, batch }),
+                (error: unknown) => ({ id: batchId, error }),
+              ),
           );
           next = batches.next();
         }
@@ -487,18 +492,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         sizes.delete(outcome.id);
         if (signal.aborted) return;
         if ('error' in outcome) throw outcome.error;
-        if (!outcome.clips) continue;
-        if (outcome.clips.length === 0) {
-          if (++subtitleFailures >= 2) {
-            throw new SpeechSynthesisFatalError(MINIMAX_SUBTITLE_ALIGNMENT_FAILED);
-          }
-        } else {
-          subtitleFailures = 0;
-        }
-        for (const clip of outcome.clips) {
-          if (signal.aborted) return;
-          yield clip;
-        }
+        if (outcome.batch) yield outcome.batch;
       }
     } finally {
       controller.abort();
@@ -513,10 +507,10 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     batch: SpeechDownloadSentence[],
     signal: AbortSignal,
     download: DownloadSynthesisOptions,
-  ): Promise<SpeechDownloadClip[] | undefined> {
+  ): Promise<SpeechDownloadBatch | undefined> {
     const texts = batch.map(({ req }) => req.text);
     const synthesize = () =>
-      this.#synthesizeRequest(service, voice, texts.join('\n'), signal, download, true);
+      this.#synthesizeRequest(service, voice, texts.join('\n'), signal, download);
     let speech;
     try {
       speech = await synthesize();
@@ -532,21 +526,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
         return undefined;
       }
     }
-    if (!speech.subtitleUrl) return [];
-    const subtitleUrl = speech.subtitleUrl;
-    const load = () => getMiniMaxSpeechCuts(subtitleUrl, texts, signal);
-    const timing = await load().catch(() => {
-      signal.throwIfAborted();
-      return load().catch(() => null);
-    });
-    if (!timing || signal.aborted) return [];
-    const clips = splitPcmWav(speech.audio, timing.cuts, timing.end);
-    return (
-      clips?.map((clip, index) => ({
-        ordinal: batch[index]!.ordinal,
-        result: { ...clip, boundaries: [] },
-      })) ?? []
-    );
+    return { ordinals: batch.map(({ ordinal }) => ordinal), result: speech };
   }
 
   #synthesizeRequest(
@@ -555,10 +535,9 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     text: string,
     signal: AbortSignal,
     download?: DownloadSynthesisOptions,
-    withSubtitles = false,
-  ): Promise<SpeechSynthesisResult & { subtitleUrl?: string }> {
+  ): Promise<SpeechSynthesisResult> {
     return runSpeechRequest(service, signal, download, () =>
-      this.#sendSpeechRequest(service, voice, text, signal, withSubtitles),
+      this.#sendSpeechRequest(service, voice, text, signal),
     );
   }
 
@@ -567,8 +546,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
     voice: string,
     text: string,
     signal: AbortSignal,
-    withSubtitles = false,
-  ): Promise<SpeechSynthesisResult & { subtitleUrl?: string }> {
+  ): Promise<SpeechSynthesisResult> {
     if (signal.aborted) throw abortError();
     if (usesOpenAIRealtime(service)) {
       return {
@@ -605,18 +583,7 @@ export class OpenAICompatibleSpeechProvider implements SpeechProvider {
       const res = await getAIFetch()(miniMaxEndpoint?.href ?? speechEndpoint(service), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...authHeaders(service) },
-        body: JSON.stringify(
-          miniMaxEndpoint
-            ? {
-                ...miniMaxSpeechBody(service, text, voice),
-                ...(withSubtitles && {
-                  audio_setting: { format: 'wav' },
-                  subtitle_enable: true,
-                  subtitle_type: 'word',
-                }),
-              }
-            : body,
-        ),
+        body: JSON.stringify(miniMaxEndpoint ? miniMaxSpeechBody(service, text, voice) : body),
         signal: controller.signal,
       });
       if (!res.ok) {

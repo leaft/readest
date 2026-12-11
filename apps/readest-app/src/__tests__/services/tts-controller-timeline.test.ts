@@ -3,6 +3,7 @@ import { TTSController } from '@/services/tts/TTSController';
 import { TTSClient, TTSMessageEvent } from '@/services/tts/TTSClient';
 import { recordMeasuredDuration } from '@/services/tts/ttsDuration';
 import { FoliateView } from '@/types/view';
+import { parseSSMLMarks } from '@/utils/ssml';
 
 // --- Heavy clients replaced with light fakes (same pattern as the main
 // controller suite); foliate tts.js provides a REAL-shaped getSentences fake
@@ -144,11 +145,13 @@ vi.mock('@/utils/lang', () => ({
   isCJKLang: vi.fn(() => false),
 }));
 
-const makeView = () => {
+const makeOverlay = () => ({ add: vi.fn<(key: string, range: Range) => void>(), remove: vi.fn() });
+
+const makeView = (overlayer = makeOverlay()) => {
   const contents = {
     doc: sectionDoc,
     index: 0,
-    overlayer: { add: vi.fn(), remove: vi.fn() },
+    overlayer,
   };
   return {
     book: { sections: [{ createDocument: vi.fn().mockResolvedValue(sectionDoc) }] },
@@ -182,6 +185,93 @@ describe('TTSController section timeline', () => {
     expect(timeline).not.toBeNull();
     expect(timeline!.length).toBe(3);
     expect(await controller.ensureTimeline()).toBe(timeline);
+  });
+
+  test('plays a cached passage once, highlights its full range, and keeps playing when highlighting is switched off', async () => {
+    const overlay = makeOverlay();
+    controller = new TTSController(null, makeView(overlay));
+    await controller.init();
+    await controller.initViewTTS(0);
+    const audio = { audio: new ArrayBuffer(16), boundaries: [], durationMs: 4000 };
+    const client = controller.ttsCustomClient;
+    controller.ttsClient = client;
+    vi.spyOn(client, 'getSectionBatches').mockResolvedValue([
+      {
+        key: 'batch:cached',
+        marks: [
+          { ordinal: 0, label: '0:0' },
+          { ordinal: 1, label: '0:1' },
+        ],
+        sourceKeys: ['first', 'second'],
+      },
+    ]);
+    vi.spyOn(client, 'matchesBatchMark').mockResolvedValue(true);
+    vi.spyOn(client, 'readBatch').mockResolvedValue(audio);
+    const finish = Promise.withResolvers<void>();
+    const holdNext = Promise.withResolvers<void>();
+    const speak = vi
+      .spyOn(client, 'speak')
+      .mockImplementation(async function* (_ssml, _signal, preload, cached) {
+        if (preload) return;
+        if (cached) {
+          yield { code: 'boundary', message: 'batch started', mark: '0' };
+          await finish.promise;
+        } else {
+          await holdNext.promise;
+        }
+        yield { code: 'end', message: 'done' };
+      });
+    const from = vi.mocked(controller.view.tts!.from);
+    from.mockReturnValue('<speak>from</speak>');
+    const originalParse = vi.mocked(parseSSMLMarks).getMockImplementation()!;
+    vi.mocked(parseSSMLMarks).mockImplementation((ssml) => ({
+      plainText: 'hello',
+      marks: [
+        { offset: 0, name: ssml.includes('from') ? '2' : '0', text: 'hello', language: 'en' },
+      ],
+    }));
+    const positions: string[] = [];
+    const getCFI = vi.mocked(controller.view.getCFI);
+    let highlightRange = sentenceRanges[0]!;
+    getCFI.mockImplementation((_section, range) => {
+      if (range) highlightRange = range;
+      return 'epubcfi(/6/2!/4/2)';
+    });
+    vi.mocked(controller.view.resolveCFI).mockImplementation(() => ({
+      index: 0,
+      anchor: () => highlightRange,
+    }));
+    controller.addEventListener('tts-position', (event) => {
+      const range = (event as CustomEvent<{ playbackRange?: Range }>).detail.playbackRange;
+      if (range) positions.push(range.toString());
+    });
+    const playing = controller.speak('<speak>batch</speak>');
+    try {
+      await vi.waitFor(() => expect(positions).toContain(`${S0} ${S1}`));
+      expect(speak).toHaveBeenCalledWith('<speak>batch</speak>', expect.anything(), false, audio);
+      expect(
+        overlay.add.mock.calls.some(
+          ([key, range]) => key === 'tts-highlight' && range?.toString() === `${S0} ${S1}`,
+        ),
+      ).toBe(true);
+      controller.setSubtitleHighlight(false);
+      expect(overlay.remove).toHaveBeenCalledWith('tts-highlight');
+      overlay.add.mockClear();
+      controller.reapplyCurrentHighlight();
+      expect(overlay.add).not.toHaveBeenCalled();
+      expect(controller.state).toBe('playing');
+      finish.resolve();
+      await vi.waitFor(() =>
+        expect(from.mock.calls.some(([range]) => range.toString() === S2)).toBe(true),
+      );
+      expect(speak.mock.calls.filter((call) => call[3] === audio)).toHaveLength(1);
+    } finally {
+      finish.resolve();
+      await controller.stop();
+      holdNext.resolve();
+      await playing;
+      vi.mocked(parseSSMLMarks).mockImplementation(originalParse);
+    }
   });
 
   test('getPlaybackInfo composes sentence position with the chunk clock', async () => {

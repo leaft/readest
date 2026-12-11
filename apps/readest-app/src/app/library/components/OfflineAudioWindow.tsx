@@ -106,9 +106,12 @@ export const OfflineAudioWindow = () => {
         import('@/services/tts/TTSSessionManager'),
       ]);
       if (!(sections && (await ttsDownloadManager.clearAttachedSections(bookHash, sections)))) {
+        const attempted = sections ? [] : ttsDownloadManager.attemptedSections(bookHash);
         await ttsDownloadManager.removeBook(bookHash, sections);
         await ttsSessionManager.stopBook(bookHash);
         await clearBookTTSDownloads(appService, bookHash, sections);
+        if (attempted.length) await clearBookTTSDownloads(appService, bookHash, attempted);
+        useTTSDownloadStore.getState().forgetCompleted(bookHash, sections);
       }
       if (chapter) setChapters((saved) => saved?.filter((row) => row.key !== chapter.key));
       setSelection(undefined);
@@ -132,6 +135,9 @@ export const OfflineAudioWindow = () => {
       id='offline_audio_window'
       isOpen={isOpen}
       title={_('Offline Audio')}
+      headerDetail={
+        isOpen && bookHash && !selection ? <TTSDownloadSpeed bookHash={bookHash} /> : undefined
+      }
       onClose={() => {
         if (deleting) return;
         setSelection(undefined);
@@ -159,7 +165,6 @@ export const OfflineAudioWindow = () => {
               {_(error)}
             </p>
           )}
-          {bookHash && !selection && <TTSDownloadSpeed bookHash={bookHash} />}
           {!selection &&
             inBook
               .filter((item) => !chapters?.some((chapter) => chapter.key === item.chapterKey))

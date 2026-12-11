@@ -935,6 +935,10 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     }
   }, [viewSettings?.ttsHighlightGranularity]);
 
+  useEffect(() => {
+    ttsControllerRef.current?.setSubtitleHighlight(viewSettings?.ttsSubtitleHighlight !== false);
+  }, [viewSettings?.ttsSubtitleHighlight]);
+
   // Keyed on the controller too, so a new or adopted session picks it up.
   useEffect(() => {
     if (!ttsController) return;
@@ -1138,6 +1142,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           ),
         );
         ttsController.setHighlightGranularity(viewSettings.ttsHighlightGranularity ?? 'word');
+        ttsController.setSubtitleHighlight(viewSettings.ttsSubtitleHighlight !== false);
         // A recording has no audio for arbitrary text: it only exists as the
         // clips the publisher timed. Reading a selection aloud from one
         // therefore means starting the narration where that passage is

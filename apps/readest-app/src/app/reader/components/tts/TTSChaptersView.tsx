@@ -2,7 +2,6 @@ import React, { useEffect, useRef } from 'react';
 import clsx from 'clsx';
 import { MdGraphicEq } from 'react-icons/md';
 import { useTranslation } from '@/hooks/useTranslation';
-import TTSDownloadSpeed from '@/components/TTSDownloadSpeed';
 import { formatBytes } from '@/utils/book';
 import {
   DAILY_QUOTA_EXCEEDED,
@@ -41,14 +40,17 @@ const TTSChaptersView: React.FC<TTSChaptersViewProps> = ({
     cacheBytes,
     statuses,
     clearing,
+    clearError,
   } = downloads;
 
   const completeCount = chapters.filter((c) => statusOf(c) === 'complete').length;
   const anyIncomplete = completeCount < chapters.length;
   const queueCount = items.length;
-  const hasExplicitDownloads = [...statuses.values()].some(
-    (status) => status.pinned || status.active,
-  );
+  const canClearDownloads =
+    queueCount > 0 ||
+    [...statuses.values()].some(
+      (status) => status.pinned || status.active || status.partialDownload,
+    );
 
   const activeRowRef = useRef<HTMLDivElement | null>(null);
 
@@ -69,7 +71,7 @@ const TTSChaptersView: React.FC<TTSChaptersViewProps> = ({
           {cacheBytes > 0 ? ` · ${formatBytes(cacheBytes)}` : ''}
         </span>
         <div className='flex shrink-0 items-center gap-2'>
-          {hasExplicitDownloads && (
+          {canClearDownloads && (
             <button
               type='button'
               className='touch-target text-base-content/70 shrink-0 text-sm font-medium disabled:opacity-40 sm:text-xs'
@@ -101,10 +103,10 @@ const TTSChaptersView: React.FC<TTSChaptersViewProps> = ({
         </div>
       </div>
 
-      {items[0] && (
-        <div className='px-2 pb-2'>
-          <TTSDownloadSpeed bookHash={items[0].bookHash} />
-        </div>
+      {clearError && (
+        <p role='alert' className='text-error px-2 py-1 text-sm'>
+          {_('Failed to delete offline audio')}
+        </p>
       )}
       <div className='flex w-full flex-col'>
         {chapters.map((chapter) => {
@@ -113,6 +115,7 @@ const TTSChaptersView: React.FC<TTSChaptersViewProps> = ({
           const isActive = item?.status === 'in_progress';
           const isQueued = item?.status === 'pending';
           const isFailed = item?.status === 'failed';
+          const canClearChapter = isFailed || (!isQueued && !isActive && status === 'partial');
           const isPlaying =
             activeSectionIndex !== null &&
             activeSectionIndex >= chapter.startSection &&
@@ -172,6 +175,17 @@ const TTSChaptersView: React.FC<TTSChaptersViewProps> = ({
                   onClick={() => cancelChapter(chapter)}
                 >
                   {_('Skip')}
+                </button>
+              )}
+              {canClearChapter && (
+                <button
+                  type='button'
+                  className='btn btn-ghost btn-sm touch-target'
+                  aria-label={_('Clear offline audio: {{title}}', { title: chapter.label })}
+                  disabled={clearing}
+                  onClick={() => void clearDownloads(chapter)}
+                >
+                  {_('Clear')}
                 </button>
               )}
               <DownloadBadge

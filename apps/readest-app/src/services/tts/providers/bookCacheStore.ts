@@ -16,7 +16,7 @@ import type { BookDataDestination } from '@/services/sync/bookData/types';
 import type { DatabaseService } from '@/types/database';
 import type { AppService, BaseDir } from '@/types/system';
 import type { SectionCacheStatus } from '../downloadChapters';
-import type { TTSCacheEntry, TTSCacheStore } from './cache';
+import type { CachedSpeechBatch, TTSCacheEntry, TTSCacheStore } from './cache';
 import { sweepTTSCaches, touchTTSCacheMeta } from './cacheSweep';
 import { createOpfsPackFs } from './opfsPackFs';
 import { SqliteTTSCacheStore, TTSPackFs } from './sqliteCacheStore';
@@ -304,6 +304,11 @@ export class BookTTSCacheStore implements TTSCacheStore {
     return opened ? opened.store.cachedKeys(keys) : new Set();
   }
 
+  async getSectionBatches(section: number): Promise<CachedSpeechBatch[]> {
+    const opened = await this.#open();
+    return (await opened?.store.getSectionBatches(section)) ?? [];
+  }
+
   async put(
     key: string,
     entry: TTSCacheEntry,
@@ -313,16 +318,25 @@ export class BookTTSCacheStore implements TTSCacheStore {
     await opened?.store.put(key, entry, meta);
   }
 
-  async registerSectionMarks(section: number, marks: string[]): Promise<void> {
+  async registerSectionMarks(
+    section: number,
+    marks: string[],
+    preserveDownload?: boolean,
+  ): Promise<void> {
     const opened = await this.#open();
     if (!opened) return;
-    await opened.store.registerSectionMarks(section, marks);
+    await opened.store.registerSectionMarks(section, marks, preserveDownload);
     this.#scheduleCompact();
   }
 
-  async recordMarkKey(section: number, ordinal: number, key: string): Promise<void> {
+  async recordMarkKey(
+    section: number,
+    ordinal: number,
+    key: string,
+    preserveBatch?: boolean,
+  ): Promise<void> {
     const opened = await this.#open();
-    await opened?.store.recordMarkKey(section, ordinal, key);
+    await opened?.store.recordMarkKey(section, ordinal, key, preserveBatch);
   }
 
   async recordMarkKeys(section: number, marks: { ordinal: number; key: string }[]): Promise<void> {
@@ -392,12 +406,7 @@ export class BookTTSCacheStore implements TTSCacheStore {
     if (created > 0 && bookHash) this.#syncPacks(bookHash, opened.store, 'push');
   }
 
-  async getSectionStatuses(): Promise<
-    Map<
-      number,
-      { total: number; recorded: number; packed: boolean; pinned: boolean; active: boolean }
-    >
-  > {
+  async getSectionStatuses(): Promise<Map<number, SectionCacheStatus>> {
     const opened = await this.#open();
     return opened ? opened.store.getSectionStatuses() : new Map();
   }

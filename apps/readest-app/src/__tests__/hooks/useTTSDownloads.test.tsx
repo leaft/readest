@@ -4,6 +4,7 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { TTSController } from '@/services/tts/TTSController';
 import type { SectionCacheStatus } from '@/services/tts/downloadChapters';
+import { TTSDownloadManager } from '@/services/tts/ttsDownloadManager';
 import { useTTSDownloadStore } from '@/store/ttsDownloadStore';
 
 const mocks = vi.hoisted(() => ({
@@ -13,10 +14,13 @@ const mocks = vi.hoisted(() => ({
   queueAll: vi.fn(),
   cancelItem: vi.fn(),
   removeBook: vi.fn(),
+  clearAttachedSections: vi.fn(),
+  attemptedSections: vi.fn<() => number[]>(() => []),
   getBookData: vi.fn(),
 }));
 
-vi.mock('@/services/tts/ttsDownloadManager', () => ({
+vi.mock('@/services/tts/ttsDownloadManager', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/tts/ttsDownloadManager')>()),
   ttsDownloadManager: {
     attachController: mocks.attachController,
     detachController: mocks.detachController,
@@ -24,6 +28,8 @@ vi.mock('@/services/tts/ttsDownloadManager', () => ({
     queueAll: mocks.queueAll,
     cancelItem: mocks.cancelItem,
     removeBook: mocks.removeBook,
+    clearAttachedSections: mocks.clearAttachedSections,
+    attemptedSections: mocks.attemptedSections,
   },
 }));
 
@@ -56,13 +62,13 @@ const makeController = (getStatuses: () => Map<number, SectionCacheStatus>) =>
 describe('useTTSDownloads', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    useTTSDownloadStore.setState({ items: {} });
+    useTTSDownloadStore.setState({ items: {}, completedSections: {} });
     mocks.getBookData.mockReturnValue({ bookDoc: { toc: [] } });
   });
 
   afterEach(() => {
     cleanup();
-    useTTSDownloadStore.setState({ items: {} });
+    useTTSDownloadStore.setState({ items: {}, completedSections: {} });
   });
 
   test('awaits asynchronous PDF chapter destinations and skips rejected links', async () => {
@@ -211,7 +217,7 @@ describe('useTTSDownloads', () => {
     );
 
     const { result } = renderHook(() => useTTSDownloads('bookhash', getController, true, true));
-    await waitFor(() => expect(controller.getSectionCacheStatuses).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(controller.getSectionCacheStatuses).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(result.current.chapters).toHaveLength(1));
     expect(result.current.statusOf(result.current.chapters[0]!)).toBe('none');
 
@@ -221,6 +227,87 @@ describe('useTTSDownloads', () => {
     await waitFor(() =>
       expect(result.current.statusOf(result.current.chapters[0]!)).toBe('complete'),
     );
+  });
+
+  test('shows a saved chapter as complete while the book-wide cache refresh is still pending', async () => {
+    const partial = { total: 55, recorded: 20, packed: false, pinned: false, active: true };
+    const packed = { ...partial, recorded: 55, packed: true };
+    const finished = { ...packed, pinned: true, active: false };
+    const allowPack = Promise.withResolvers<void>();
+    const allowRefresh = Promise.withResolvers<void>();
+    let disk = partial;
+    let slowRefresh = false;
+    const controller = makeController(() => new Map());
+    Object.assign(controller, {
+      getTTSDownloader: () => ({
+        parallelChapters: true,
+        download: async (
+          _sections: number[],
+          report: (progress: { sectionIndex: number; done: number; total: number }) => void,
+        ) => {
+          report({ sectionIndex: 0, done: 55, total: 55 });
+          await allowPack.promise;
+          disk = packed;
+        },
+      }),
+      beginDownloadSections: vi.fn(async () => {}),
+      completeDownloadSections: vi.fn(async () => {
+        disk = finished;
+      }),
+    });
+    vi.mocked(controller.getSectionCacheStatuses).mockImplementation(async (sections) => {
+      if (!sections && slowRefresh) await allowRefresh.promise;
+      return new Map([[0, disk]]);
+    });
+    const getController = () => controller;
+    const manager = new TTSDownloadManager();
+    const { result } = renderHook(() => useTTSDownloads('bookhash', getController, true, true));
+    try {
+      await waitFor(() => expect(result.current.chapters).toHaveLength(1));
+      const chapter = result.current.chapters[0]!;
+      await waitFor(() => expect(result.current.statusOf(chapter)).toBe('partial'));
+      act(() => {
+        manager.attachController('bookhash', getController);
+        manager.queueChapter('bookhash', chapter);
+      });
+      await waitFor(() => expect(result.current.itemFor(chapter)?.done).toBe(55));
+      expect(result.current.statusOf(chapter)).toBe('partial');
+
+      slowRefresh = true;
+      await act(async () => allowPack.resolve());
+
+      expect(disk).toBe(finished);
+      expect(result.current.itemFor(chapter)).toBeUndefined();
+      expect(result.current.statusOf(chapter)).toBe('complete');
+
+      await act(async () => allowRefresh.resolve());
+      expect(result.current.statusOf(chapter)).toBe('complete');
+
+      disk = { ...partial, active: false };
+      await act(async () => result.current.refresh());
+      expect(result.current.statusOf(chapter)).toBe('partial');
+    } finally {
+      await act(async () => {
+        allowPack.resolve();
+        allowRefresh.resolve();
+      });
+      manager.detachController('bookhash');
+      localStorage.removeItem('readest_tts_download_queue');
+    }
+  });
+
+  test('clears a failed chapter through the live cache without cancelling the book', async () => {
+    const controller = makeController(() => new Map());
+    const getController = () => controller;
+    mocks.clearAttachedSections.mockResolvedValueOnce(true);
+    const { result } = renderHook(() => useTTSDownloads('bookhash', getController, false, true));
+    await waitFor(() => expect(result.current.chapters).toHaveLength(1));
+
+    await act(async () => result.current.clearDownloads(result.current.chapters[0]!));
+
+    expect(mocks.clearAttachedSections).toHaveBeenCalledWith('bookhash', [0]);
+    expect(mocks.removeBook).not.toHaveBeenCalled();
+    expect(controller.getSectionCacheStatuses).toHaveBeenCalledTimes(1);
   });
 
   test('ignores an older cache refresh that resolves after a newer one', async () => {
@@ -289,5 +376,20 @@ describe('useTTSDownloads', () => {
     expect(controller.clearDownloads).toHaveBeenCalledTimes(1);
     expect(controller.getSectionCacheStatuses).toHaveBeenCalledTimes(1);
     expect(result.current.clearing).toBe(false);
+  });
+
+  test('clear all recovers the legacy failed chapter range before removing the queue', async () => {
+    const controller = makeController(() => new Map());
+    const getController = () => controller;
+    mocks.attemptedSections.mockReturnValueOnce([2, 3]);
+    const { result } = renderHook(() =>
+      useTTSDownloads('bookhash-reader-session', getController, false, true),
+    );
+
+    await act(async () => result.current.clearDownloads());
+
+    expect(mocks.attemptedSections).toHaveBeenCalledBefore(mocks.removeBook);
+    expect(controller.clearDownloads).toHaveBeenNthCalledWith(1);
+    expect(controller.clearDownloads).toHaveBeenNthCalledWith(2, [2, 3]);
   });
 });

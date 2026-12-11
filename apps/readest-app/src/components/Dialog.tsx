@@ -54,6 +54,8 @@ interface DialogProps {
   fullScreen?: boolean;
   dismissible?: boolean;
   header?: ReactNode;
+  /** Content below the title, outside the scrolling body. */
+  headerDetail?: ReactNode;
   title?: string;
   className?: string;
   bgClassName?: string;
@@ -107,6 +109,7 @@ const Dialog: React.FC<DialogProps> = ({
   fullScreen = false,
   dismissible = true,
   header,
+  headerDetail,
   title,
   className,
   bgClassName,
@@ -583,6 +586,10 @@ const Dialog: React.FC<DialogProps> = ({
             </div>
           )}
         </div>
+
+        {headerDetail && (
+          <div className='shrink-0 px-4 pb-1 text-center empty:hidden'>{headerDetail}</div>
+        )}
 
         {useOverlayScroll ? (
           // OverlayScrollbarsComponent owns the scroller; the inner viewport

@@ -72,31 +72,6 @@ const writePcmWav = (format: Omit<PcmAudio, 'samples'>, blocks: Uint8Array[]): A
   return buffer;
 };
 
-export const splitPcmWav = (
-  audio: ArrayBuffer,
-  cutsMs: number[],
-  subtitleEndMs: number,
-): { audio: ArrayBuffer; durationMs: number }[] | null => {
-  const pcm = readPcmWav(audio);
-  if (!pcm) return null;
-  const frameSize = pcm.channels * 2;
-  const end = pcm.samples.length / frameSize;
-  // Allow for one frame of timestamp rounding at the end of the file.
-  if (subtitleEndMs > ((end + 1) * 1000) / pcm.sampleRate) return null;
-  const cuts = [0, ...cutsMs.map((ms) => Math.round((ms * pcm.sampleRate) / 1000)), end];
-  const clips: { audio: ArrayBuffer; durationMs: number }[] = [];
-  for (let index = 1; index < cuts.length; index++) {
-    const from = cuts[index - 1]!;
-    const to = cuts[index]!;
-    if (!(to > from && to <= end)) return null;
-    clips.push({
-      audio: writePcmWav(pcm, [pcm.samples.subarray(from * frameSize, to * frameSize)]),
-      durationMs: ((to - from) * 1000) / pcm.sampleRate,
-    });
-  }
-  return clips;
-};
-
 export const joinSpeechAudio = async (
   chunks: ArrayBuffer[],
   signal: AbortSignal,

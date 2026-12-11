@@ -284,6 +284,25 @@ const TTSPanel: React.FC<SettingsPanelPanelProp> = ({ bookKey, onRegisterReset }
         data-setting-id='settings.tts.ttsHighlightStyle'
       />
 
+      <BoxedList>
+        <SettingsSwitchRow
+          label={_('Subtitle Highlighting')}
+          description={_('Highlight the text being read aloud')}
+          checked={viewSettings.ttsSubtitleHighlight !== false}
+          onChange={() =>
+            saveViewSettings(
+              envConfig,
+              bookKey,
+              'ttsSubtitleHighlight',
+              viewSettings.ttsSubtitleHighlight === false,
+              false,
+              false,
+            )
+          }
+          data-setting-id='settings.tts.subtitleHighlight'
+        />
+      </BoxedList>
+
       {showInlineReadings && (
         <BoxedList title={_('Speech')} data-setting-id='settings.tts.speech'>
           <SettingsSwitchRow

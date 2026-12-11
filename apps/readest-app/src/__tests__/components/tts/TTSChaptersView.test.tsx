@@ -20,7 +20,7 @@ vi.mock('@/utils/book', () => ({
 import TTSChaptersView from '@/app/reader/components/tts/TTSChaptersView';
 import type { UseTTSDownloadsResult } from '@/app/reader/hooks/useTTSDownloads';
 import type { DownloadChapter } from '@/services/tts/downloadChapters';
-import { useTTSDownloadStore, type TTSDownloadItem } from '@/store/ttsDownloadStore';
+import type { TTSDownloadItem } from '@/store/ttsDownloadStore';
 
 const chapters: DownloadChapter[] = [
   { key: 'a', label: 'Chapter One', depth: 0, startSection: 0, endSection: 1 },
@@ -73,23 +73,7 @@ const withItems = (items: TTSDownloadItem[]) => ({
 describe('TTSChaptersView', () => {
   afterEach(() => {
     cleanup();
-    useTTSDownloadStore.setState({ items: {}, outputByBook: {} });
     Element.prototype.scrollIntoView = originalScrollIntoView;
-  });
-
-  test('shows newly playable audio in the last minute and the download rate', () => {
-    const item = makeItem('a', 'in_progress', 3, 10);
-    useTTSDownloadStore.setState({ items: { [item.id]: item } });
-    useTTSDownloadStore.getState().addOutput('book', 4800, 12 * 60_000);
-    render(
-      <TTSChaptersView
-        downloads={makeDownloads(withItems([item]))}
-        activeSectionIndex={null}
-        isEink={false}
-      />,
-    );
-    expect(screen.getByText('Downloading · 4,800 characters/min')).toBeTruthy();
-    expect(screen.getByText('Last minute: 12 min of playable audio added')).toBeTruthy();
   });
 
   test('lists every chapter with a download control', () => {
@@ -140,6 +124,26 @@ describe('TTSChaptersView', () => {
     render(<TTSChaptersView downloads={downloads} activeSectionIndex={null} isEink={false} />);
     expect(screen.getByText('Download failed')).toBeTruthy();
     fireEvent.click(screen.getByLabelText('Resume download: Chapter Two'));
+    expect(downloads.downloadChapter).toHaveBeenCalledWith(chapters[1]);
+  });
+
+  test('offers both chapter clearing and Clear all when failures have released their pins', () => {
+    const downloads = makeDownloads(withItems([makeItem('b', 'failed')]));
+    render(<TTSChaptersView downloads={downloads} activeSectionIndex={null} isEink={false} />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear offline audio: Chapter Two' }));
+    expect(downloads.clearDownloads).toHaveBeenCalledWith(chapters[1]);
+    fireEvent.click(screen.getByText('Clear all'));
+    expect(downloads.clearDownloads).toHaveBeenLastCalledWith();
+  });
+
+  test('a failed queue row can be retried even when its chapter cache is complete', () => {
+    const downloads = makeDownloads({
+      ...withItems([makeItem('b', 'failed')]),
+      statusOf: vi.fn().mockReturnValue('complete'),
+    });
+    render(<TTSChaptersView downloads={downloads} activeSectionIndex={null} isEink={false} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Resume download: Chapter Two' }));
     expect(downloads.downloadChapter).toHaveBeenCalledWith(chapters[1]);
   });
 

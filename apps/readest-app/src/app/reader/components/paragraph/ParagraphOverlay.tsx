@@ -605,7 +605,11 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
       registry.delete(TTS_HIGHLIGHT_NAME);
     };
 
-    if (!ttsHighlight || ttsHighlight.index !== focusIndex) {
+    if (
+      viewSettings?.ttsSubtitleHighlight === false ||
+      !ttsHighlight ||
+      ttsHighlight.index !== focusIndex
+    ) {
       clear();
       return clear;
     }
@@ -623,7 +627,7 @@ const ParagraphOverlay: React.FC<ParagraphOverlayProps> = ({
     }
     registry.set(TTS_HIGHLIGHT_NAME, new Highlight(range));
     return clear;
-  }, [ttsHighlight, focusIndex, paragraphs]);
+  }, [ttsHighlight, focusIndex, paragraphs, viewSettings?.ttsSubtitleHighlight]);
 
   // Paint the book's highlights that fall in the focused paragraph onto the
   // clone (#6200). The overlay hides the page, so a highlight made here — or

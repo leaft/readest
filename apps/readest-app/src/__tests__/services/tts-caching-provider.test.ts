@@ -1,7 +1,9 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { NodeDatabaseService } from '@/services/database/nodeDatabaseService';
 import { CachingProvider, computeTTSCacheKey, TTSCacheStore } from '@/services/tts/providers/cache';
+import { SqliteTTSCacheStore } from '@/services/tts/providers/sqliteCacheStore';
 import {
   SpeechProvider,
   SpeechSynthesisPermanentError,
@@ -54,11 +56,51 @@ describe('CachingProvider', () => {
     await provider.synthesize(req('a'), signal());
     await provider.clearDownloads();
     expect(clearing.clearDownloads).toHaveBeenCalled();
-    // Served from memory, it would never reach the store again, so the
-    // re-downloaded section could not pack.
+    // An explicit clear also forces fresh synthesis for this sentence.
     await provider.synthesize(req('a'), signal());
     expect(inner.synthesize).toHaveBeenCalledTimes(2);
     expect(store.put).toHaveBeenCalledTimes(2);
+  });
+
+  test('retrying a download writes audio that previously survived only in memory', async () => {
+    const indexed = Object.assign(store, {
+      cachedKeys: async (keys: string[]) => new Set(keys.filter((key) => store.map.has(key))),
+    });
+    indexed.put.mockRejectedValueOnce(new Error('temporary storage failure'));
+    const options = { download: { order: 0 } };
+    await expect(provider.synthesize(req(), signal(), options)).rejects.toThrow(
+      'temporary storage failure',
+    );
+    expect(await provider.cachedSentences(7, [{ ordinal: 0, req: req() }])).toEqual(new Set());
+
+    await provider.synthesize(req(), signal(), options);
+    expect(await provider.cachedSentences(7, [{ ordinal: 0, req: req() }])).toEqual(new Set([0]));
+    expect(inner.synthesize).toHaveBeenCalledTimes(1);
+  });
+
+  test('a download at the cache limit keeps newly written audio before workers finish marking it', async () => {
+    const db = await NodeDatabaseService.open(':memory:');
+    try {
+      const sqlite = new SqliteTTSCacheStore(db, { budgetBytes: 8 });
+      const provider = new CachingProvider(inner, sqlite);
+      const requests = [req('first'), req('second')];
+      const section = 7;
+      await provider.beginDownloadSections([section]);
+      await provider.registerSectionManifest(section, ['m0', 'm1']);
+      await provider.cachedSentences(
+        section,
+        requests.map((req, ordinal) => ({ req, ordinal })),
+      );
+
+      for (const request of requests) {
+        await provider.synthesize(request, signal(), { download: { order: 0 } });
+      }
+
+      const keys = requests.map((request) => computeTTSCacheKey('fake', request));
+      expect(await sqlite.cachedKeys(keys)).toEqual(new Set(keys));
+    } finally {
+      await db.close();
+    }
   });
 
   test('tells the inner provider when the cache serves a sentence it may still have pending', async () => {
@@ -104,7 +146,7 @@ describe('CachingProvider', () => {
     );
   });
 
-  test('finds the sentences of a section already stored and records their marks in one go', async () => {
+  test('finds stored sentences and maps all download marks in one go', async () => {
     const batched = Object.assign(store, {
       cachedKeys: vi.fn(async (keys: string[]) => new Set(keys.filter((k) => store.map.has(k)))),
       recordMarkKeys: vi.fn(async () => {}),
@@ -116,6 +158,7 @@ describe('CachingProvider', () => {
     ]);
     expect(cached).toEqual(new Set([1]));
     expect(batched.recordMarkKeys).toHaveBeenCalledWith(7, [
+      { ordinal: 0, key: computeTTSCacheKey('fake', req('a')) },
       { ordinal: 1, key: computeTTSCacheKey('fake', req('b')) },
     ]);
   });

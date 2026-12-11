@@ -573,6 +573,7 @@ export const DEFAULT_TTS_CONFIG: TTSConfig = {
   ttsLocation: '',
   ttsHighlightOptions: { style: 'highlight', color: '#808080' },
   ttsHighlightGranularity: 'word',
+  ttsSubtitleHighlight: true,
   ttsMediaMetadata: 'sentence',
   ttsPlayerStyle: 'full',
   ttsSkipInlineAnnotations: false,
