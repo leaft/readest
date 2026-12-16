@@ -375,6 +375,17 @@ export class CachingProvider implements SpeechProvider {
     return null;
   }
 
+  async preloadCached(req: SpeechSynthesisRequest, signal: AbortSignal) {
+    if (this.#inner.cacheable === false || signal.aborted) return null;
+    const key = this.#key(req);
+    const recent = this.#recent.get(key);
+    if (recent) return recent;
+    const cached = await this.#readStored(req).catch(() => null);
+    if (!cached || signal.aborted) return null;
+    this.#remember(key, cached);
+    return cached;
+  }
+
   // A synced pack arrived after these sentences' own lookups missed: the
   // provider need not synthesize the ones still in flight.
   #onImported(keys: string[]): void {

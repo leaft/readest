@@ -67,6 +67,14 @@ interface PreparedChunk {
   trimmedDurationSec: number;
 }
 
+interface PreloadedBatch {
+  key: string;
+  rate: number;
+  audio: Promise<SpeechSynthesisResult | null>;
+  prepared?: Promise<PreparedChunk | null>;
+  result?: SpeechSynthesisResult;
+}
+
 interface ChunkMeta {
   mark: TTSMark;
   boundaries: TTSWordBoundary[];
@@ -135,6 +143,7 @@ export class BufferedTTSClient implements TTSClient {
   // Upcoming paragraphs' first sentences, decoded and time-stretched while the
   // current one plays, in reading order (see #prepareAhead).
   #preparedChunks = new Map<string, Promise<PreparedChunk>>();
+  #preloadedBatch?: PreloadedBatch;
   // The prepared key of the playing paragraph's first sentence: no longer ahead.
   #playingParagraphKey: string | null = null;
 
@@ -565,8 +574,12 @@ export class BufferedTTSClient implements TTSClient {
         const webPlayer = this.#player;
         let prepared: PreparedChunk;
         try {
-          const ahead = !stored && index === 0 ? this.#takePrepared(req, rate) : null;
-          prepared = await (ahead ?? this.#prepareChunkBuffer(webPlayer, audio.data, rate));
+          const ahead = stored
+            ? this.#takePreparedBatch(stored, rate)
+            : index === 0
+              ? this.#takePrepared(req, rate)
+              : null;
+          prepared = (await ahead) ?? (await this.#prepareChunkBuffer(webPlayer, audio.data, rate));
         } catch (error) {
           // Malformed MP3 must not dead-end the session: same UX as no-audio.
           console.warn('Failed to decode TTS audio for:', mark.text, error);
@@ -640,6 +653,13 @@ export class BufferedTTSClient implements TTSClient {
       if (passed === key) break;
     }
     return prepared;
+  }
+
+  #takePreparedBatch(audio: SpeechSynthesisResult, rate: number) {
+    const batch = this.#preloadedBatch;
+    if (batch?.result !== audio) return null;
+    this.#preloadedBatch = undefined;
+    return batch.rate === rate ? batch.prepared : null;
   }
 
   async #prepareChunkBuffer(
@@ -723,6 +743,7 @@ export class BufferedTTSClient implements TTSClient {
     // A handover (the next paragraph starting) keeps what was prepared for it.
     if (!handover) {
       this.#preparedChunks.clear();
+      this.#preloadedBatch = undefined;
       this.#playingParagraphKey = null;
     }
     await this.stopInternal();
@@ -872,7 +893,46 @@ export class BufferedTTSClient implements TTSClient {
   }
 
   async readBatch(key: string): Promise<SpeechSynthesisResult | null> {
-    return this.provider instanceof CachingProvider ? this.provider.readBatch(key) : null;
+    if (!(this.provider instanceof CachingProvider)) return null;
+    const batch = this.#preloadedBatch;
+    if (batch?.key === key) {
+      const audio = await batch.audio;
+      if (this.#preloadedBatch === batch) {
+        if (audio && batch.prepared) batch.result = audio;
+        else this.#preloadedBatch = undefined;
+        if (audio) return audio;
+      }
+    }
+    return this.provider.readBatch(key);
+  }
+
+  // A stored passage bypasses the sentence preloader. Read at most one
+  // passage ahead and prepare its buffer at the current playback speed.
+  async preloadBatch(key: string): Promise<boolean> {
+    if (this.#preloadedBatch?.key === key) return !!(await this.#preloadedBatch.audio);
+    const player = this.#player;
+    const rate = this.#rate;
+    const batch: PreloadedBatch = { key, rate, audio: this.readBatch(key).catch(() => null) };
+    this.#preloadedBatch = batch;
+    if (player instanceof WebAudioPlayer) {
+      batch.prepared = batch.audio
+        .then((result) => {
+          if (!result || this.#preloadedBatch !== batch) return null;
+          // Keep the compressed audio intact if playback needs to prepare it again.
+          return this.#prepareChunkBuffer(player, result.audio.slice(0), rate);
+        })
+        .catch(() => null);
+    }
+    return !!(await batch.audio);
+  }
+
+  async preloadCachedSentence(mark: TTSMark, signal: AbortSignal): Promise<boolean> {
+    if (!(this.provider instanceof CachingProvider) || signal.aborted) return false;
+    const [req] = await this.#requestsFor([mark]);
+    const cached = await this.provider.preloadCached(req!, signal);
+    if (!cached || signal.aborted) return false;
+    this.#prepareAhead(req!, cached.audio);
+    return true;
   }
 
   // Map the download's marks using the same keys as warmSentence, and tell the
@@ -958,6 +1018,8 @@ export class BufferedTTSClient implements TTSClient {
 
   async clearDownloads(sections?: number[]): Promise<void> {
     if (this.provider instanceof CachingProvider) {
+      this.#preloadedBatch = undefined;
+      this.#preparedChunks.clear();
       await this.provider.clearDownloads(sections);
     }
   }
@@ -1028,8 +1090,7 @@ export class BufferedTTSClient implements TTSClient {
   }
 
   async shutdown(): Promise<void> {
-    await this.stopInternal();
-    this.#preparedChunks.clear();
+    await this.stop();
     await this.#player.shutdown();
     await this.provider.shutdown?.();
     this.initialized = false;

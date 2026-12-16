@@ -45,6 +45,7 @@ vi.mock('@/services/tts/EdgeTTSClient', () => ({
   DEFAULT_SENTENCE_GAP_SEC: 0.15,
   EdgeTTSClient: vi.fn().mockImplementation(function (this: Record<string, unknown>) {
     Object.assign(this, makeMockClient('edge-tts'), {
+      canDownload: vi.fn().mockReturnValue(false),
       getSectionCacheStatuses: vi.fn().mockResolvedValue(new Map()),
     });
   }),

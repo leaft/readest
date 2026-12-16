@@ -92,10 +92,16 @@ describe('BufferedTTSClient with a windowed provider', () => {
     return client;
   };
 
-  const speak = (client: InstanceType<Client>, signal: AbortSignal, preload = false) => {
+  const speak = (
+    client: InstanceType<Client>,
+    signal: AbortSignal,
+    preload = false,
+    stored?: SpeechSynthesisResult,
+  ) => {
     const events: TTSMessageEvent[] = [];
     const done = (async () => {
-      for await (const event of await client.speak('<ssml/>', signal, preload)) events.push(event);
+      for await (const event of await client.speak('<ssml/>', signal, preload, stored))
+        events.push(event);
     })();
     return { events, done };
   };
@@ -322,6 +328,80 @@ describe('BufferedTTSClient with a windowed provider', () => {
       expect(provider.synthesize).toHaveBeenCalled();
     });
   });
+  test('prepares a downloaded clip before handover and plays it with the configured gap', async () => {
+    const { CachingProvider } = await import('@/services/tts/providers/cache');
+    const get = vi.fn(async () => audio());
+    const provider = makeProvider();
+    const client = await start(new CachingProvider(provider, { get, put: async () => {} }));
+    const decode = vi.spyOn(FakeAudioContext.prototype, 'decodeAudioData');
+    const abort = new AbortController();
+    try {
+      const first = speak(client, abort.signal, false, audio());
+      await vi.waitFor(() => expect(first.events[0]?.code).toBe('boundary'));
+      const ctx = FakeAudioContext.instances.at(-1)!;
+      const firstClip = ctx.sources[0]!;
+
+      client.preloadBatch('batch:next');
+      await vi.waitFor(() => expect(decode).toHaveBeenCalledTimes(2));
+      expect(firstClip.endedFired).toBe(false);
+
+      await ctx.advanceTo(firstClip.endTime);
+      await first.done;
+      await client.stop(true);
+      const next = await client.readBatch('batch:next');
+      expect(next).not.toBeNull();
+      const second = speak(client, abort.signal, false, next!);
+      await vi.waitFor(() => expect(second.events[0]?.code).toBe('boundary'));
+      expect(ctx.sources[1]!.startedAt).toBeCloseTo(firstClip.endTime + 0.3);
+      expect(decode).toHaveBeenCalledTimes(2);
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(provider.synthesize).not.toHaveBeenCalled();
+      await ctx.advanceTo(ctx.sources[1]!.endTime);
+      await second.done;
+    } finally {
+      abort.abort();
+      await client.stop();
+      decode.mockRestore();
+    }
+  });
+
+  test('prepares a cached sentence from disk without calling synthesis on a cache miss', async () => {
+    const { CachingProvider, computeTTSCacheKey } = await import('@/services/tts/providers/cache');
+    const provider = makeProvider();
+    const key = computeTTSCacheKey(provider.id, {
+      lang: 'en',
+      text: parsedMarks[0]!.text,
+      voice: 'v1',
+      pitch: 1,
+    });
+    const get = vi.fn(async (id: string) => (id === key ? audio() : null));
+    const client = await start(new CachingProvider(provider, { get, put: async () => {} }));
+    const decode = vi.spyOn(FakeAudioContext.prototype, 'decodeAudioData');
+    const abort = new AbortController();
+    try {
+      parsedMarks = parsedMarks.slice(0, 1);
+      const mark = { ...parsedMarks[0]!, offset: 0 };
+      await expect(client.preloadCachedSentence(mark, abort.signal)).resolves.toBe(true);
+      await expect(
+        client.preloadCachedSentence({ ...mark, text: 'Missing.' }, abort.signal),
+      ).resolves.toBe(false);
+      await vi.waitFor(() => expect(decode).toHaveBeenCalledTimes(1));
+
+      const playing = speak(client, abort.signal);
+      await vi.waitFor(() => expect(playing.events[0]?.code).toBe('boundary'));
+      expect(decode).toHaveBeenCalledTimes(1);
+      expect(get.mock.calls.filter(([id]) => id === key)).toHaveLength(1);
+      expect(provider.synthesize).not.toHaveBeenCalled();
+      const ctx = FakeAudioContext.instances.at(-1)!;
+      await ctx.advanceTo(ctx.sources[0]!.endTime);
+      await playing.done;
+    } finally {
+      abort.abort();
+      await client.stop();
+      decode.mockRestore();
+    }
+  });
+
   describe('downloads', () => {
     test('prefetchSentences hands a section to the provider on the download lane', async () => {
       const prefetch = vi.fn();

@@ -24,7 +24,7 @@ import { NativeTTSClient } from './NativeTTSClient';
 import { EdgeTTSClient } from './EdgeTTSClient';
 import { BufferedTTSClient } from './BufferedTTSClient';
 import { createBookTTSCacheStore } from './providers/bookCacheStore';
-import { CachingProvider } from './providers/cache';
+import { CachingProvider, type CachedSpeechBatch } from './providers/cache';
 import type { SpeechSynthesisResult } from './providers/types';
 import { ReadestVoiceProvider } from './providers/readest';
 import { OpenAICompatibleSpeechProvider } from './providers/openaiCompatible';
@@ -258,6 +258,12 @@ export class TTSController extends EventTarget {
     // The next narrated section's recording, for the client to queue.
     narration: Promise<MediaOverlaySection | null>;
   } | null = null;
+  #preloadedAudioSection?: {
+    after: Document | null;
+    index: number;
+    doc: Document;
+    client: TTSClient;
+  };
   // Signal for queued background preloads: a windowed provider keeps them
   // until it aborts, so a voice change or stop must withdraw them.
   #preloadAbort = new AbortController();
@@ -970,7 +976,7 @@ export class TTSController extends EventTarget {
     return ssml;
   }
 
-  async #initTTSForSection(sectionIndex: number): Promise<boolean> {
+  async #initTTSForSection(sectionIndex: number, preparedDoc?: Document): Promise<boolean> {
     const sections = this.view.book.sections;
     if (!sections || sectionIndex < 0 || sectionIndex >= sections.length) {
       return false;
@@ -1003,7 +1009,21 @@ export class TTSController extends EventTarget {
 
     const currentSection = this.#getPrimaryContent();
     if (currentSection?.index !== sectionIndex) {
-      await this.onSectionChange?.(sectionIndex);
+      const navigation = this.onSectionChange?.(sectionIndex);
+      if (preparedDoc) {
+        // The audio and its text are ready. Follow in the reader without
+        // putting layout of the next chapter on the playback path.
+        const view = this.view;
+        void navigation
+          ?.then(() => {
+            if (this.view === view && this.#ttsDoc === preparedDoc && this.state === 'playing') {
+              this.reapplyCurrentHighlight();
+            }
+          })
+          .catch((error) => console.warn('Could not follow the playing chapter', error));
+      } else {
+        await navigation;
+      }
     }
 
     // Prefer a live rendered document for the section, re-queried AFTER the
@@ -1012,11 +1032,12 @@ export class TTSController extends EventTarget {
     // it carries the display transforms and highlights anchor into it by
     // identity. Otherwise replay a fresh document through the same transform
     // pipeline so speech and highlight offsets match the displayed text.
-    const liveDoc = this.#getLiveSectionDoc(sectionIndex);
+    const liveDoc = preparedDoc ? undefined : this.#getLiveSectionDoc(sectionIndex);
     const doc =
-      liveDoc && !(await this.#needsFullPassageDocument(liveDoc, sectionIndex))
+      preparedDoc ??
+      (liveDoc && !(await this.#needsFullPassageDocument(liveDoc, sectionIndex))
         ? liveDoc
-        : await this.#createSectionDoc(section);
+        : await this.#createSectionDoc(section));
 
     // The section changed (or is initializing): any previous timeline maps a
     // dead document.
@@ -1313,6 +1334,7 @@ export class TTSController extends EventTarget {
   }
 
   async clearDownloads(sections?: number[]) {
+    this.#withdrawPreloads();
     await this.#downloadClient().clearDownloads(sections);
   }
 
@@ -1730,7 +1752,7 @@ export class TTSController extends EventTarget {
     return await this.#initTTSForSection(index);
   }
 
-  async #initTTSForNextSection(): Promise<boolean> {
+  async #initTTSForNextSection(playing = false): Promise<boolean> {
     if (await this.#initTTSForAdjacentChunk(1)) return true;
     const nextIndex = this.#ttsSectionIndex + 1;
     const sections = this.view.book.sections;
@@ -1739,7 +1761,16 @@ export class TTSController extends EventTarget {
       return false;
     }
 
-    return await this.#initTTSForSection(nextIndex);
+    const ready = this.#preloadedAudioSection;
+    this.#preloadedAudioSection = undefined;
+    const preparedDoc =
+      playing &&
+      ready?.after === this.#ttsDoc &&
+      ready.index === nextIndex &&
+      ready.client === this.ttsClient
+        ? ready.doc
+        : undefined;
+    return await this.#initTTSForSection(nextIndex, preparedDoc);
   }
 
   async #initTTSForPrevSection(): Promise<boolean> {
@@ -1841,6 +1872,7 @@ export class TTSController extends EventTarget {
   async preloadNextSSML(count: number = 4) {
     const tts = this.#getTts();
     if (!tts) return;
+    const { signal } = this.#preloadAbort;
     if (
       this.ttsClient === this.ttsCustomClient &&
       (await this.ttsCustomClient.getSectionBatches(this.#ttsSectionIndex)).length
@@ -1849,6 +1881,7 @@ export class TTSController extends EventTarget {
     // A windowed engine takes preloads as hints it batches on a GPU worker that
     // is slower than an online voice: keep about three minutes of upcoming
     // paragraphs requested, however short they are, so the buffer never drains.
+    if (signal.aborted || tts !== this.#getTts()) return;
     const capabilities = this.ttsClient.getCapabilities();
     const byDuration = !!capabilities.windowedPrefetch;
     const maxCount = byDuration ? PRELOAD_MAX_PARAGRAPHS : count;
@@ -1896,25 +1929,28 @@ export class TTSController extends EventTarget {
       rawSsmls.length < maxCount && (!byDuration || seconds < PRELOAD_AHEAD_SEC);
     if ((byDuration || capabilities.preloadsAudio) && sectionEnded && budgetLeft()) {
       const chunkAnchor = this.#adjacentChunkAnchor(1);
-      const section = this.#ttsSectionIndex;
-      const downloadClient = this.#downloadClient();
-      const localPlayback =
-        !chunkAnchor &&
-        this.ttsClient === downloadClient &&
-        (await downloadClient.getSectionCacheStatuses()).get(section)?.pinned;
-      if (section !== this.#ttsSectionIndex || tts !== this.#getTts()) return;
-      if (!localPlayback && (!this.#nextOpening || this.#nextOpening.after !== this.#ttsDoc)) {
+      const canContinue = !this.stopAtChapterEnd || !!chunkAnchor || this.narrationActive;
+      if (canContinue && (!this.#nextOpening || this.#nextOpening.after !== this.#ttsDoc)) {
+        const section = this.#ttsSectionIndex;
+        const downloadClient = this.#downloadClient();
+        const localPlayback =
+          this.ttsClient === downloadClient &&
+          (await downloadClient.getSectionCacheStatuses()).get(section)?.pinned;
+        if (signal.aborted || section !== this.#ttsSectionIndex || tts !== this.#getTts()) return;
         this.#nextOpening = {
           after: this.#ttsDoc,
           ssmls: chunkAnchor
-            ? this.#sectionOpening(this.#ttsSectionIndex, chunkAnchor)
-            : this.#sectionOpening(this.#ttsSectionIndex + 1),
+            ? this.#sectionOpening(this.#ttsSectionIndex, {
+                from: chunkAnchor,
+                cacheOnly: localPlayback,
+              })
+            : this.#sectionOpening(this.#ttsSectionIndex + 1, { cacheOnly: localPlayback }),
           narration: chunkAnchor ? Promise.resolve(null) : this.#nextNarration(),
         };
       }
       // Offered again on every preload: the client takes it only once this
       // section's last audio file is playing (#7193).
-      if (!localPlayback && this.#nextOpening) {
+      if (canContinue && this.#nextOpening) {
         const narration = await this.#nextOpening.narration;
         if (narration) await this.#queueNarration(narration);
         for (const ssml of await this.#nextOpening.ssmls) {
@@ -1933,35 +1969,74 @@ export class TTSController extends EventTarget {
     }
     // In reading order, one after another: a windowed provider queues preloads
     // as they arrive, so the paragraph read next must reach it first.
-    const { signal } = this.#preloadAbort;
     for (const ssml of ssmls) {
+      if (signal.aborted) return;
       await this.preloadSSML(ssml, signal);
     }
   }
 
-  // Up to about PRELOAD_AHEAD_SEC of a section's opening paragraphs as raw
-  // SSML, from a throwaway TTS over a fresh document (never the live one), the
-  // same way the live session will produce them so preloads match playback.
-  // `from` starts at a chunk instead: chunk documents keep the full section's
-  // element indices, so its anchor resolves in the fresh document too.
-  async #sectionOpening(sectionIndex: number, from?: (doc: Document) => Range): Promise<string[]> {
-    if (
-      this.ttsClient === this.ttsCustomClient &&
-      (await this.ttsCustomClient.getSectionBatches(sectionIndex)).length
-    )
-      return [];
+  // Use a separate cursor so the first cached audio can be resolved without
+  // moving the live highlight. Regular lookahead also takes the opening SSML
+  // for its existing background synthesis. A chunk anchor resolves against
+  // the full section document because visible chunks keep its element indices.
+  async #sectionOpening(
+    sectionIndex: number,
+    {
+      from,
+      cacheOnly = false,
+      doc: currentDoc,
+    }: {
+      from?: (doc: Document) => Range;
+      cacheOnly?: boolean;
+      doc?: Document;
+    } = {},
+  ): Promise<string[]> {
+    const client = this.ttsClient;
+    const buffered = this.#downloadClient();
+    const after = this.#ttsDoc;
+    const { signal } = this.#preloadAbort;
+    const granularity = this.#ttsGranularity;
     const section = this.view.book.sections?.[sectionIndex];
     if (!section?.createDocument) return [];
     try {
-      const doc = await this.#createSectionDoc(section);
+      const batches =
+        client === this.ttsCustomClient
+          ? await this.ttsCustomClient.getSectionBatches(sectionIndex)
+          : [];
+      const doc = currentDoc ?? (await this.#createSectionDoc(section));
       const { TTS } = await import('foliate-js/tts.js');
       const { textWalker } = await import('foliate-js/text-walker.js');
-      const tts = new TTS(doc, textWalker, createTTSNodeFilter(), () => {}, this.#ttsGranularity);
-      const voiceId = this.ttsClient.getVoiceId();
+      const tts = new TTS(doc, textWalker, createTTSNodeFilter(), () => {}, granularity);
+      const voiceId = client.getVoiceId();
       const ssmls: string[] = [];
       let seconds = 0;
+      const readOnly = cacheOnly || batches.length > 0;
+      let checkCache = client === buffered && (readOnly || (!from && buffered.canDownload()));
       const first = from ? tts.from(from(doc)) : tts.start();
       for (let raw = first; raw && ssmls.length < PRELOAD_MAX_PARAGRAPHS; raw = tts.next()) {
+        if (signal.aborted || client !== this.ttsClient || after !== this.#ttsDoc) return [];
+        if (checkCache) {
+          const ssml = await this.#preprocessSSML(raw);
+          const mark = ssml ? parseSSMLMarks(ssml, this.ttsLang || 'en').marks[0] : undefined;
+          if (!mark) continue;
+          const key = await this.#cachedOpeningBatch(tts, mark, batches, granularity);
+          if (signal.aborted || client !== this.ttsClient || after !== this.#ttsDoc) return [];
+          const ready =
+            (key && (await buffered.preloadBatch(key))) ||
+            (await buffered.preloadCachedSentence(mark, signal));
+          if (
+            ready &&
+            !from &&
+            !signal.aborted &&
+            after === this.#ttsDoc &&
+            client === this.ttsClient &&
+            sectionIndex === this.#ttsSectionIndex + 1
+          ) {
+            this.#preloadedAudioSection = { after, index: sectionIndex, doc, client };
+          }
+          if (readOnly) return [];
+          checkCache = false;
+        }
         ssmls.push(raw);
         const text = raw.replace(/<[^>]*>/g, ' ');
         seconds += estimateSentenceSeconds(text, this.ttsLang || 'en', voiceId);
@@ -1972,6 +2047,34 @@ export class TTSController extends EventTarget {
       console.warn('TTS preload of an upcoming opening failed', sectionIndex, err);
       return [];
     }
+  }
+
+  async #cachedOpeningBatch(
+    tts: ViewTTS,
+    mark: TTSMark,
+    batches: CachedSpeechBatch[],
+    granularity: TTSGranularity,
+  ): Promise<string | undefined> {
+    if (!batches.length) return undefined;
+    const range = tts.setMark(mark.name);
+    if (!range) return undefined;
+    const { getSentences } = await import('foliate-js/tts.js');
+    const { textWalker } = await import('foliate-js/text-walker.js');
+    for (const entry of getSentences(tts.doc, textWalker, createTTSNodeFilter(), granularity)) {
+      if (!isSameRange(entry.range, range)) continue;
+      const label = `${entry.blockIndex}:${entry.markName}`;
+      for (const batch of batches) {
+        const index = batch.marks.findIndex((mark) => mark.label === label);
+        if (
+          batch.marks.length > 1 &&
+          index >= 0 &&
+          (await this.ttsCustomClient.matchesBatchMark(batch, index, mark))
+        )
+          return batch.key;
+      }
+      break;
+    }
+    return undefined;
   }
 
   // The recording playback moves on to: the next narrated section, stepping
@@ -2056,6 +2159,8 @@ export class TTSController extends EventTarget {
     passage?: StoredPassage;
     stopAfter?: string;
     next?: Range;
+    nextBatchKey?: string;
+    nextCachedRange?: Range | null;
   }> {
     if (this.ttsClient !== this.ttsCustomClient || this.#ttsSectionIndex < 0) return {};
     const section = this.#ttsSectionIndex;
@@ -2072,7 +2177,7 @@ export class TTSController extends EventTarget {
       this.#suppressMarkHighlight = false;
     }
     const first = firstRange ? timeline.sentenceAt(timeline.indexOfRange(firstRange)) : null;
-    if (!first) return {};
+    if (!first || !firstRange) return {};
 
     const indices = new Map<string, number>();
     for (let i = 0; i < timeline.length; i++) {
@@ -2095,8 +2200,13 @@ export class TTSController extends EventTarget {
       if (firstIndex == null || lastIndex == null || lastIndex <= firstIndex) continue;
       if (i > 0) {
         const target = indices.get(label);
-        if (target != null)
-          return { stopAfter: marks[i - 1]!.name, next: timeline.sentenceAt(target)!.range };
+        if (target != null) {
+          return {
+            stopAfter: marks[i - 1]!.name,
+            next: timeline.sentenceAt(target)!.range,
+            nextBatchKey: batch.key,
+          };
+        }
         continue;
       }
       const audio = await this.ttsCustomClient.readBatch(batch.key);
@@ -2104,6 +2214,7 @@ export class TTSController extends EventTarget {
       const range = timeline.sentenceAt(firstIndex)!.range.cloneRange();
       const last = timeline.sentenceAt(lastIndex)!.range;
       range.setEnd(last.endContainer, last.endOffset);
+      const next = timeline.sentenceAt(lastIndex + 1);
       return {
         passage: {
           audio,
@@ -2111,11 +2222,38 @@ export class TTSController extends EventTarget {
           last,
           firstIndex,
           lastIndex,
-          next: timeline.sentenceAt(lastIndex + 1)?.range,
+          next: next?.range,
         },
+        nextBatchKey: next
+          ? byLabel.get(`${next.blockIndex}:${next.markName}`)?.batch.key
+          : undefined,
+        nextCachedRange: next?.range ?? null,
       };
     }
-    return {};
+    // The whole utterance uses sentence audio. Its successor starts at the
+    // next block, which can itself begin with a packed passage.
+    for (let i = timeline.indexOfRange(firstRange) + 1; i < timeline.length; i++) {
+      const next = timeline.sentenceAt(i)!;
+      if (next.blockIndex !== first.blockIndex) return { nextCachedRange: next.range };
+    }
+    return { nextCachedRange: null };
+  }
+
+  #preloadAfterCachedAudio(range: Range | null): void {
+    if (range && this.#ttsDoc) {
+      void this.#sectionOpening(this.#ttsSectionIndex, {
+        from: () => range,
+        cacheOnly: true,
+        doc: this.#ttsDoc,
+      });
+      return;
+    }
+    const anchor = this.#adjacentChunkAnchor(1);
+    if (anchor) {
+      void this.#sectionOpening(this.#ttsSectionIndex, { from: anchor, cacheOnly: true });
+    } else if (!this.stopAtChapterEnd) {
+      void this.#sectionOpening(this.#ttsSectionIndex + 1, { cacheOnly: true });
+    }
   }
 
   #showStoredPassage(passage: StoredPassage, first: TTSMark) {
@@ -2218,7 +2356,7 @@ export class TTSController extends EventTarget {
               await this.#stopAtChapterBoundary();
               return;
             }
-            if (await this.#initTTSForNextSection()) {
+            if (await this.#initTTSForNextSection(true)) {
               await this.forward(false, true);
             } else {
               // End of book: nothing left to speak.
@@ -2264,16 +2402,27 @@ export class TTSController extends EventTarget {
         let sentenceRange: Range | undefined;
         let stepAfter: { range?: Range; advance: boolean } | null = null;
         let preloadedNext = false;
+        const cachedSuccessor = stored.nextBatchKey || stored.nextCachedRange !== undefined;
         const preloadNext = () => {
-          if (preloadedNext || oneTime || stored.passage || stored.stopAfter || signal.aborted)
-            return;
+          if (preloadedNext || oneTime || signal.aborted) return;
           preloadedNext = true;
-          void this.preloadNextSSML();
+          if (cachedSuccessor && (stepped || this.pauseAfterSentence)) return;
+          if (stored.nextBatchKey) {
+            void this.ttsCustomClient.preloadBatch(stored.nextBatchKey);
+          } else if (stored.nextCachedRange !== undefined) {
+            this.#preloadAfterCachedAudio(stored.nextCachedRange);
+          } else {
+            void this.preloadNextSSML();
+          }
         };
         // Or once this paragraph is slow to become audible (uncached audio
         // waits on the network; the next paragraphs should not).
-        const preloadTimer = setTimeout(preloadNext, PRELOAD_NEXT_AFTER_MS);
-        signal.addEventListener('abort', () => clearTimeout(preloadTimer), { once: true });
+        const preloadTimer = cachedSuccessor
+          ? undefined
+          : setTimeout(preloadNext, PRELOAD_NEXT_AFTER_MS);
+        if (preloadTimer) {
+          signal.addEventListener('abort', () => clearTimeout(preloadTimer), { once: true });
+        }
         for await (const { code, mark } of iter) {
           // Anything the iterator yields means the client is done waiting:
           // 'boundary' is the first audible chunk, 'end'/'error' resolve the
@@ -2288,7 +2437,7 @@ export class TTSController extends EventTarget {
           // Once this paragraph is audible: stepping through the next ones is
           // synchronous DOM work that would otherwise sit in the pause before it.
           clearTimeout(preloadTimer);
-          preloadNext();
+          if (!cachedSuccessor || code === 'boundary') preloadNext();
           if (stored.passage) {
             if (code === 'boundary') this.#showStoredPassage(stored.passage, marks[0]!);
             continue;
@@ -2639,6 +2788,8 @@ export class TTSController extends EventTarget {
   #withdrawPreloads() {
     this.#preloadAbort.abort();
     this.#preloadAbort = new AbortController();
+    this.#nextOpening = null;
+    this.#preloadedAudioSection = undefined;
   }
 
   async stop(handover = false) {
@@ -2734,7 +2885,7 @@ export class TTSController extends EventTarget {
         return await this.#stopAtChapterBoundary();
       }
       await this.#handleNavigationWithoutSSML(
-        () => this.#initTTSForNextSection(),
+        () => this.#initTTSForNextSection(isAutoAdvance && isPlaying),
         isPlaying,
         undefined,
         isAutoAdvance,

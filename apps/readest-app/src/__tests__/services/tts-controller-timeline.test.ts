@@ -90,15 +90,15 @@ const S2 = 'The final sentence wraps the paragraph completely together.';
 let sectionDoc: Document;
 let sentenceRanges: Range[] = [];
 
-const buildSectionDoc = () => {
+const buildSectionDoc = (sentences = [S0, S1, S2]) => {
   const parser = new DOMParser();
   sectionDoc = parser.parseFromString(
-    `<!DOCTYPE html><html lang="en"><body><p id="p">${S0} ${S1} ${S2}</p></body></html>`,
+    `<!DOCTYPE html><html lang="en"><body><p id="p">${sentences.join(' ')}</p></body></html>`,
     'text/html',
   );
   const textNode = sectionDoc.getElementById('p')!.firstChild!;
   const full = textNode.textContent!;
-  sentenceRanges = [S0, S1, S2].map((s) => {
+  sentenceRanges = sentences.map((s) => {
     const start = full.indexOf(s);
     const range = sectionDoc.createRange();
     range.setStart(textNode, start);
@@ -117,7 +117,11 @@ vi.mock('foliate-js/tts.js', () => ({
       next: vi.fn().mockReturnValue(undefined),
       prev: vi.fn().mockReturnValue(undefined),
       from: vi.fn().mockReturnValue('<speak>from</speak>'),
-      setMark: vi.fn().mockImplementation(() => sentenceRanges[0]!.cloneRange()),
+      setMark: vi
+        .fn()
+        .mockImplementation((name: string) =>
+          (sentenceRanges[Number(name)] ?? sentenceRanges[0])?.cloneRange(),
+        ),
       getLastRange: vi.fn().mockImplementation(() => sentenceRanges[0]!.cloneRange()),
       doc: null,
     });
@@ -271,6 +275,160 @@ describe('TTSController section timeline', () => {
       holdNext.resolve();
       await playing;
       vi.mocked(parseSSMLMarks).mockImplementation(originalParse);
+    }
+  });
+
+  test.each([
+    true,
+    false,
+  ])('reads the next cached clip while the current one is still playing (pack %s)', async (packed) => {
+    buildSectionDoc([S0, S1, S2, 'One more sentence follows the final listed passage.']);
+    controller = new TTSController(null, makeView());
+    await controller.init();
+    await controller.initViewTTS(0);
+    const client = controller.ttsCustomClient;
+    controller.ttsClient = client;
+    vi.spyOn(client, 'getSectionBatches').mockResolvedValue(
+      (packed ? [0, 2] : [0]).map((first) => ({
+        key: `batch:${first}`,
+        marks: [first, first + 1].map((ordinal) => ({ ordinal, label: `0:${ordinal}` })),
+        sourceKeys: ['first', 'second'],
+      })),
+    );
+    vi.spyOn(client, 'matchesBatchMark').mockResolvedValue(true);
+    const read = vi.spyOn(client, 'readBatch').mockResolvedValue({
+      audio: new ArrayBuffer(16),
+      boundaries: [],
+    });
+    const preloadSentence = vi.spyOn(client, 'preloadCachedSentence').mockResolvedValue(true);
+    const parse = vi.mocked(parseSSMLMarks);
+    const originalParse = parse.getMockImplementation()!;
+    parse.mockImplementation((ssml, lang) => {
+      const parsed = originalParse(ssml, lang);
+      return ssml.includes('from')
+        ? { ...parsed, marks: parsed.marks.map((mark) => ({ ...mark, name: '2', text: S2 })) }
+        : parsed;
+    });
+    const audible = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    vi.spyOn(client, 'speak').mockImplementation(async function* () {
+      yield { code: 'boundary', message: 'playing the first batch', mark: '0' };
+      audible.resolve();
+      await finish.promise;
+    });
+    const playing = controller.speak('<speak>batch</speak>');
+    try {
+      await audible.promise;
+      if (packed) {
+        await vi.waitFor(() =>
+          expect(read.mock.calls.map(([key]) => key)).toEqual(['batch:0', 'batch:2']),
+        );
+      } else {
+        await vi.waitFor(() =>
+          expect(preloadSentence).toHaveBeenCalledWith(
+            expect.objectContaining({ name: '2', text: S2 }),
+            expect.any(AbortSignal),
+          ),
+        );
+        expect(read).toHaveBeenCalledOnce();
+      }
+    } finally {
+      finish.resolve();
+      await playing;
+      await controller.stop();
+      parse.mockImplementation(originalParse);
+    }
+  });
+
+  test.each([
+    { current: true, next: true, stop: false },
+    { current: true, next: false, stop: false },
+    { current: false, next: true, stop: false },
+    { current: false, next: false, stop: false },
+    { current: true, next: true, stop: true },
+  ])('preloads at a chapter boundary (current pack $current, next pack $next, stop $stop)', async ({
+    current,
+    next,
+    stop,
+  }) => {
+    const view = makeView();
+    const createDocument = vi.fn().mockResolvedValue(sectionDoc.cloneNode(true));
+    view.book.sections!.push({ ...view.book.sections![0]!, createDocument });
+    controller = new TTSController(null, view);
+    await controller.init();
+    await controller.initViewTTS(0);
+    const client = controller.ttsCustomClient;
+    controller.ttsClient = client;
+    controller.stopAtChapterEnd = stop;
+    vi.spyOn(client, 'canDownload').mockReturnValue(true);
+    vi.spyOn(client, 'getSectionBatches').mockImplementation(async (section) =>
+      (section === 0 ? current : next)
+        ? [
+            {
+              key: `batch:${section}`,
+              marks: [0, 1, 2].map((ordinal) => ({ ordinal, label: `0:${ordinal}` })),
+              sourceKeys: ['first', 'second', 'third'],
+            },
+          ]
+        : [],
+    );
+    vi.spyOn(client, 'matchesBatchMark').mockResolvedValue(true);
+    vi.spyOn(client, 'getSectionCacheStatuses').mockResolvedValue(
+      new Map([
+        [0, { pinned: current || next, packed: true, total: 3, recorded: 3, active: false }],
+      ]),
+    );
+    const preloadSentence = vi.spyOn(client, 'preloadCachedSentence').mockResolvedValue(true);
+    const read = vi.spyOn(client, 'readBatch').mockResolvedValue({
+      audio: new ArrayBuffer(16),
+      boundaries: [],
+    });
+    const finish = Promise.withResolvers<void>();
+    const finishNext = Promise.withResolvers<void>();
+    const navigation = Promise.withResolvers<void>();
+    controller.onSectionChange = vi.fn(() => navigation.promise);
+    const heard: (number | null)[] = [];
+    vi.spyOn(client, 'speak').mockImplementation(async function* (_ssml, _signal, preload) {
+      if (preload) return;
+      const section = controller.getSectionIndex();
+      heard.push(section);
+      yield { code: 'boundary', message: 'chapter playing', mark: '0' };
+      if (section === 0) {
+        await finish.promise;
+        yield { code: 'end', message: 'current chapter ended' };
+      } else {
+        await finishNext.promise;
+      }
+    });
+    const playing = controller.speak('<speak>batch</speak>');
+    try {
+      if (stop) {
+        await vi.waitFor(() => expect(heard).toEqual([0]));
+        expect(createDocument).not.toHaveBeenCalled();
+      } else if (next) {
+        await vi.waitFor(() => expect(read).toHaveBeenCalledWith('batch:1'));
+      } else {
+        await vi.waitFor(() =>
+          expect(preloadSentence).toHaveBeenCalledWith(
+            expect.objectContaining({ text: 'hello' }),
+            expect.any(AbortSignal),
+          ),
+        );
+      }
+      expect(controller.getSectionIndex()).toBe(0);
+      expect(controller.onSectionChange).not.toHaveBeenCalled();
+      if (!stop) {
+        finish.resolve();
+        await vi.waitFor(() => expect(heard).toEqual([0, 1]));
+        expect(controller.onSectionChange).toHaveBeenCalledWith(1);
+        expect(createDocument).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      navigation.resolve();
+      await controller.stop();
+      finish.resolve();
+      finishNext.resolve();
+      await playing;
     }
   });
 

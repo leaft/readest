@@ -22,6 +22,8 @@ vi.mock('@/services/tts/EdgeTTSClient', () => ({
     Object.assign(this, createMockTTSClient('edge'), {
       setSentenceGap: vi.fn(),
       setParagraphGap: vi.fn(),
+      canDownload: vi.fn().mockReturnValue(false),
+      getSectionCacheStatuses: vi.fn().mockResolvedValue(new Map()),
     });
   }),
 }));
